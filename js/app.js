@@ -8,7 +8,7 @@ const SS = localStorage;
 // كل بيانات الدخول محفوظة محلياً بشكل دائم (لا تُمسح بإغلاق المتصفح، فقط بزر خروج). لا شيء آخر يُخزن.
 const S = { owner: 'gj_s_owner', repo: 'gj_s_repo', branch: 'gj_s_branch', token: 'gj_s_token', pwd: 'gj_s_pwd' };
 
-let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null };
+let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [] };
 
 // الرفع لا يستمر بعد إغلاق المتصفح (لا شيء يعمل بعد موت الصفحة) — لذا:
 // 1) نحذّر من إغلاق/تحديث التبويب أثناء الرفع. 2) إعادة الحفظ تُكمل من حيث توقفت (تتخطى المرفوع).
@@ -229,7 +229,7 @@ $('btn-login').onclick = async () => {
 function logout() {
   try { MEM.blobs.forEach(u => { try { URL.revokeObjectURL(u); } catch {} }); } catch {}
   [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k));
-  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null };
+  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [] };
   location.reload();
 }
 $('btn-logout').onclick = logout;
@@ -593,50 +593,152 @@ function getMediaDuration(file) {
   });
 }
 
-// ---------- اليوميات (ملف entries.json مشفّر بالكامل) ----------
-// شكل الملف في الريبو: {"v":1,"iv":"...","data":"..."} حيث data = AES-GCM(مصفوفة اليوميات JSON).
-// ملفات data/crypto.json و entries.json و media/*.enc كلها غير مقروءة بدون كلمة السر.
+// ---------- اليوميات: فهرس خفيف + ملف مستقل لكل يومية ----------
+// data/index.json = ملخص كل اليوميات (عنوان/نص/تاريخ/مزاج/عداد مرفقات) — يُعاد كتابته كاملاً في كل حفظ
+//   لكنه خفيف جداً (لا مصغّرات base64 ولا مسارات ملفات) → صغير حتى مع آلاف اليوميات.
+// data/entries/<id>.json = السجل الكامل ليومية واحدة (بما فيها المرفقات) — يُكتب عند تغييرها فقط.
+// لماذا الفصل؟ الملف الموحّد القديم كان يُعاد تشفيره ورفعه كاملاً مع أي تعديل بسيط — مع كثرة
+// اليوميات يكبر ويبطئ ويُعطَل على ضعف الإنترنت. التقسيم يعزل كل يومية: حفظ صغير وسريع ومتين.
+// شكل كل ملف مشفّر: {"v":1,"iv":"...","data":"..."} حيث data = AES-GCM-256(JSON).
+async function encJSON(obj) {
+  const key = await getKey();
+  const json = JSON.stringify(obj);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(json)));
+  return JSON.stringify({ v: 1, alg: 'AES-GCM-256-PBKDF2', iv: b64e(iv), data: b64e(ct) });
+}
+async function decJSON(str) {
+  let parsed;
+  try { parsed = JSON.parse(str); } catch { throw new Error('ملف اليوميات تالف'); }
+  if (Array.isArray(parsed)) return parsed; // بيانات قديمة غير مشفرة (قبل التشفير)
+  if (parsed && parsed.v === 1 && parsed.iv && parsed.data) {
+    try {
+      const key = await getKey();
+      const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(parsed.iv) }, key, b64d(parsed.data));
+      return JSON.parse(new TextDecoder().decode(pt));
+    } catch { throw new Error('تعذّر فك التشفير — كلمة السر خاطئة أو البيانات مشفرة بكلمة أخرى'); }
+  }
+  throw new Error('ملف اليوميات بصيغة غير معروفة');
+}
+
+function computeCounts(e) {
+  const files = [...(e.bundle?.files || []), ...(e.attachments || [])];
+  const counts = { image: 0, video: 0, audio: 0 };
+  for (const f of files) if (counts[f.kind] !== undefined) counts[f.kind]++;
+  return counts;
+}
+// الشكل الخفيف المحفوظ في الفهرس — يُشتق من اليومية إن كانت مرفقاتها محملة، وإلا يحتفظ بعداداتها الجاهزة
+function toIndexEntry(e) {
+  const loaded = e.attachments !== undefined;
+  return {
+    id: e.id, date: e.date, title: e.title, text: e.text, mood: e.mood,
+    createdAt: e.createdAt, updatedAt: e.updatedAt,
+    counts: loaded ? computeCounts(e) : (e.counts || { image: 0, video: 0, audio: 0 }),
+    hasBundle: e.bundle ? true : !!e.hasBundle,
+  };
+}
+
+// كتابة ملف يومية واحدة — isNew: ملف جديد (بلا sha)؛ وإلا يُجلب sha الحالي أولاً (GitHub يتطلبها للتحديث)
+async function putEntryFile(id, entryObj, msg, isNew) {
+  const c = ctx();
+  const wrapper = await encJSON(entryObj);
+  const body = { message: msg, content: b64e(new TextEncoder().encode(wrapper)), branch: c.branch };
+  if (!isNew) {
+    try { const meta = await gh(`data/entries/${id}.json?ref=${encodeURIComponent(c.branch)}`); body.sha = meta.sha; }
+    catch (err) { if (!String(err.message).includes('404')) throw err; } // غير موجود بعد → إنشاء بلا sha
+  }
+  const j = await gh(`data/entries/${id}.json`, { method: 'PUT', body: JSON.stringify(body) });
+  return j.content.sha;
+}
+
+// كتابة الفهرس كاملاً — عبر toIndexEntry فلا يحمل المحفوظ في الذاكرة مرفقات ولا مصغّرات
+async function persistIndex(msg) {
+  const c = ctx();
+  const wrapper = await encJSON(MEM.entries.map(toIndexEntry));
+  const content = b64e(new TextEncoder().encode(wrapper));
+  const put = async () => {
+    const body = { message: msg, content, branch: c.branch };
+    if (MEM.sha) body.sha = MEM.sha;
+    return gh('data/index.json', { method: 'PUT', body: JSON.stringify(body) });
+  };
+  try {
+    const j = await put();
+    MEM.sha = j.content.sha;
+  } catch (err) {
+    if (!/GitHub (409|422)/.test(err.message || '')) throw err;
+    // تعارض sha (جهاز آخر سبقك) — حدّث الـ sha وأعد المحاولة مرة واحدة
+    try { const meta = await gh(`data/index.json?ref=${encodeURIComponent(c.branch)}`); MEM.sha = meta.sha; }
+    catch (e2) { if (!String(e2.message).includes('404')) throw err; }
+    const j = await put();
+    MEM.sha = j.content.sha;
+  }
+}
+
+// جلب السجل الكامل ليومية (مرفقاتها) عند فتحها فقط — الفهرس لا يحملها
+async function ensureFull(e) {
+  if (!e || e.attachments !== undefined) return e;
+  const c = ctx();
+  const cs = e.counts || {};
+  if (!(cs.image || cs.video || cs.audio) && !e.hasBundle && !e.bundle) { e.attachments = []; return e; } // بلا مرفقات → بلا طلب
+  const j = await (async () => {
+    try { return await gh(`data/entries/${e.id}.json?ref=${encodeURIComponent(c.branch)}`); }
+    catch (err) {
+      if (String(err.message).includes('404')) { e.attachments = []; return null; } // ملف مفقود — نكمل بنص سليم بدل تعليق
+      throw err;
+    }
+  })();
+  if (!j) return e;
+  const parsed = await decJSON(new TextDecoder().decode(b64d(j.content)));
+  e.attachments = (parsed && parsed.attachments) || [];
+  e.bundle = (parsed && parsed.bundle) || undefined;
+  return e;
+}
+
 async function loadEntries() {
   const c = ctx();
   try {
-    const j = await gh(`data/entries.json?ref=${encodeURIComponent(c.branch)}`);
+    const j = await gh(`data/index.json?ref=${encodeURIComponent(c.branch)}`);
     MEM.sha = j.sha;
-    const raw = new TextDecoder().decode(b64d(j.content));
-    let parsed;
-    try { parsed = JSON.parse(raw); } catch { throw new Error('ملف اليوميات تالف'); }
-    if (Array.isArray(parsed)) {
-      // بيانات قديمة غير مشفرة (قبل التشفير): تُقرأ وتُشفّر عند أول حفظ
-      MEM.entries = parsed;
-    } else if (parsed && parsed.v === 1 && parsed.iv && parsed.data) {
-      try {
-        const key = await getKey();
-        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64d(parsed.iv) }, key, b64d(parsed.data));
-        MEM.entries = JSON.parse(new TextDecoder().decode(pt));
-        if (!Array.isArray(MEM.entries)) MEM.entries = [];
-      } catch {
-        throw new Error('تعذّر فك التشفير — كلمة السر خاطئة أو البيانات مشفرة بكلمة أخرى');
-      }
-    } else throw new Error('ملف اليوميات بصيغة غير معروفة');
+    const arr = await decJSON(new TextDecoder().decode(b64d(j.content)));
+    MEM.entries = (Array.isArray(arr) ? arr : []).map(x => ({ ...x, attachments: undefined, bundle: undefined }));
     setConn(true);
   } catch (e) {
-    if (String(e.message).includes('404')) { MEM.entries = []; MEM.sha = null; setConn(true); }
-    else { setConn(false); throw e; }
+    if (String(e.message).includes('404')) {
+      // لا فهرس بعد — جرّب الملف القديم الموحّد ورحّله (مرة واحدة وبانتظار اكتمالها)
+      const ok = await migrateLegacy();
+      if (!ok) { MEM.entries = []; MEM.sha = null; setConn(true); }
+    } else { setConn(false); throw e; }
+  }
+  // يوميات كانت مفتوحة قبل التحديث: أعد جلب مرفقاتها (بدونها يبقى مؤشر التحميل)
+  if (MEM.open.size) {
+    await Promise.all([...MEM.open].map(id => {
+      const e = MEM.entries.find(x => x.id === id);
+      return e ? ensureFull(e).catch(() => {}) : null;
+    }));
   }
   MEM.loaded = true;
   renderAll();
 }
 
-async function persistEntries(msg) {
+// ترحيل الملف القديم data/entries.json → فهرس + ملف لكل يومية (مرة واحدة، وبانتظارها كي لا يُكتب
+// فهرس يشير ليوميات بلا ملفات كاملة)
+async function migrateLegacy() {
   const c = ctx();
-  const key = await getKey();
-  const json = JSON.stringify(MEM.entries);
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(json)));
-  const wrapper = JSON.stringify({ v: 1, alg: 'AES-GCM-256-PBKDF2', iv: b64e(iv), data: b64e(ct) });
-  const body = { message: msg, content: b64e(new TextEncoder().encode(wrapper)), branch: c.branch };
-  if (MEM.sha) body.sha = MEM.sha;
-  const j = await gh('data/entries.json', { method: 'PUT', body: JSON.stringify(body) });
-  MEM.sha = j.content.sha;
+  let arr;
+  try {
+    const j = await gh(`data/entries.json?ref=${encodeURIComponent(c.branch)}`);
+    arr = await decJSON(new TextDecoder().decode(b64d(j.content)));
+  } catch (e) { if (String(e.message).includes('404')) return false; throw e; }
+  if (!Array.isArray(arr)) return false;
+  for (const e of arr) {
+    try { await putEntryFile(e.id, e, `journal: migrate ${e.id}`, true); }
+    catch (err) { if (!/GitHub 422/.test(err.message || '')) throw err; } // موجود من محاولة سابقة — محتواه نفسه
+  }
+  MEM.entries = arr;
+  MEM.sha = null;
+  await persistIndex('journal: migrate to per-entry files');
+  try { await delPath('data/entries.json', c.branch); } catch { /* حذف الملف القديم غير مصيري — الفهرس يُقرأ أولاً */ }
+  return true;
 }
 
 function addFiles(list) {
@@ -845,8 +947,10 @@ $('btn-save-entry').onclick = async () => {
     const prepared = await prepareItems(items, date, prog);
     const atts = await uploadPrepared(prepared, c, prog);
     prog('تشفير اليومية وحفظها... 🔐');
-    MEM.entries.unshift({ id: 'e' + Date.now(), date, title: title || '(بدون عنوان)', text: text || '', mood, createdAt: new Date().toISOString(), attachments: atts });
-    await persistEntries(`journal: new entry ${date}`);
+    const entryObj = { id: 'e' + Date.now(), date, title: title || '(بدون عنوان)', text: text || '', mood, createdAt: new Date().toISOString(), attachments: atts };
+    await putEntryFile(entryObj.id, entryObj, `journal: new entry ${date}`, true); // ملف اليومية أولاً
+    MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts }); // والكامل في الذاكرة — يُعرض فوراً
+    await persistIndex(`journal: new entry ${date}`);
     clearEntryForm();
     // إزالة المرفوعات من الذاكرة فوراً — المصغّرات تكفي للعرض، والكامل يُحمّل عند الضغط عليه
     for (const a of atts) dropBlob(a.path);
@@ -929,7 +1033,7 @@ async function syncOutbox(auto, onlyId) {
   if (!navigator.onLine) { renderOutbox(); return; }
   const c = ctx();
   if (!c.token || !c.pwd) return;
-  // المزامنة تكتب فوق entries.json فتحتاج sha محمّلاً — حمّل أولاً إن لزم
+  // المزامنة تكتب فوق الفهرس فتحتاج sha محمّلاً — حمّل أولاً إن لزم
   if (!MEM.loaded) {
     try { await loadEntries(); } catch { renderOutbox(); return; }
   }
@@ -950,8 +1054,10 @@ async function syncOutbox(auto, onlyId) {
         const raw = new Uint8Array(await f.blob.arrayBuffer());
         atts.push(await uploadPayload({ path: f.path, src: f.src, kind: f.kind, mime: f.mime, thumb: f.thumb, tw: f.tw, th: f.th, dur: f.dur, note: f.note, compNote: '' }, raw, c, () => {}, si, it.files.length));
       }
-      MEM.entries.unshift({ id: 'e' + Date.now(), date: it.date, title: it.title, text: it.text, mood: it.mood, createdAt: it.createdAt, attachments: atts });
-      await persistEntries(`journal: sync offline ${it.date}`);
+      const entryObj = { id: 'e' + Date.now(), date: it.date, title: it.title, text: it.text, mood: it.mood, createdAt: it.createdAt, attachments: atts };
+      await putEntryFile(entryObj.id, entryObj, `journal: sync offline ${it.date}`, true);
+      MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts });
+      await persistIndex(`journal: sync offline ${it.date}`);
       await outboxDel(it.id);
     } catch (e) {
       it.status = 'failed'; it.error = String(e.message || e).slice(0, 120);
@@ -1096,12 +1202,12 @@ async function downloadEntry(id) {
 
 // ---------- اليوميات مغلقة (أكورديون): الضغط يفتح، وبداخلها تعديل وحذف ----------
 function entryCounts(e) {
-  const files = [...(e.bundle?.files || []), ...(e.attachments || [])];
-  const n = (k) => files.filter(f => f.kind === k).length;
+  // محفّرة المرفقات إن كانت محملة (دقيقة دائماً)، وإلا عدّاد الفهرس (يعمل قبل تحميل المرفقات)
+  const c = e.attachments !== undefined ? computeCounts(e) : (e.counts || { image: 0, video: 0, audio: 0 });
   const parts = [];
-  if (n('image')) parts.push(`🖼️${n('image')}`);
-  if (n('video')) parts.push(`🎬${n('video')}`);
-  if (n('audio')) parts.push(`🔊${n('audio')}`);
+  if (c.image) parts.push(`🖼️${c.image}`);
+  if (c.video) parts.push(`🎬${c.video}`);
+  if (c.audio) parts.push(`🔊${c.audio}`);
   return parts.join(' ');
 }
 function entryHTML(e) {
@@ -1113,10 +1219,14 @@ function entryHTML(e) {
     <span class="meta">📅 ${esc(e.date)}${e.mood ? ' ' + esc(e.mood) : ''}${counts ? ' • ' + counts : ''}</span>
   </div>`;
   if (!isOpen) return head;
+  // مرفقات اليومية لم تُحمَّل بعد (التفصيل يأتي من ملفها المستقل عند الفتح) — مؤشر ثم محتوى
+  if (e.attachments === undefined) return head + `<div class="entry-body"><p class="muted">⏳ جارٍ تحميل المرفقات...</p></div>`;
   if (MEM.editing === e.id) return head + entryEditHTML(e);
+  const tags = entryTags(e);
   return head + `<div class="entry-body">
     <div class="emeta muted">أُنشئت: ${new Date(e.createdAt).toLocaleString('ar')}${e.updatedAt ? ' • عُدّلت: ' + new Date(e.updatedAt).toLocaleString('ar') : ''}</div>
     <div>${esc(e.text).replace(/\n/g, '<br>')}</div>
+    ${tags.length ? `<div class="chips">${tags.map(t => `<button class="chip${MEM.filterTag === t ? ' sel' : ''}" data-tag="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
     ${e.bundle?.files?.length ? `<div class="atts">${e.bundle.files.map((f, j) => bundleTag(e, f, e.id + '_b' + j)).join('')}</div>` : ''}
     ${e.attachments?.length ? `<div class="atts">${e.attachments.map((a, j) => mediaTag(a, e.id + '_' + j, e.id)).join('')}</div>` : ''}
     <div class="row">${(e.bundle?.files?.length || e.attachments?.length) ? `<button data-all="${e.id}">▶ تحميل الكل</button>` : ''}<button data-edit="${e.id}">✏️ تعديل</button><button data-dl="${e.id}">⬇️ تنزيل ZIP</button><button data-del="${e.id}">🗑 حذف اليومية</button></div>
@@ -1131,16 +1241,94 @@ function entryEditHTML(e) {
       <label>المزاج<select id="ee-mood">${moods.map(m => `<option value="${esc(m)}"${e.mood === m ? ' selected' : ''}>${m || '—'}</option>`).join('')}</select></label>
     </div>
     <label>ملاحظات<textarea id="ee-text" rows="4">${esc(e.text)}</textarea></label>
+
+    <div class="atts-edit">
+      <h4>📎 المرفقات</h4>
+      <div id="ee-atts"></div>
+      <div class="row">
+        <button id="ee-addfiles" type="button">📎 إضافة ملفات</button>
+        <input type="file" id="ee-fileinput" multiple accept="image/*,video/*,audio/*" style="display:none">
+      </div>
+    </div>
+
     <div class="row"><button data-esave="${e.id}" class="primary">💾 حفظ التعديل</button><button data-ecancel>إلغاء</button></div>
   </div>`;
+}
+
+function renderEditAtts(e) {
+  const cont = $('ee-atts');
+  if (!cont) return;
+  const atts = e.attachments || [];
+  let html = atts.map((a, j) => {
+    const deleted = MEM.editDel.has(j);
+    const emoji = a.kind === 'image' ? '🖼️' : a.kind === 'video' ? '🎬' : '🔊';
+    const thumbHtml = a.thumb ? `<img src="data:${a.mime};base64,${a.thumb}" class="att-thumb-sm" alt="">` : `<span class="att-kind">${emoji}</span>`;
+    return `<div class="pend-row${deleted ? ' att-del' : ''}">
+      <div class="pend-top">
+        <span class="chip">${thumbHtml} ${esc(a.name)}${a.size ? ' (' + (a.size / 1048576).toFixed(1) + 'MB)' : ''}</span>
+        <a href="#" data-attdel="${j}">${deleted ? '↩️ إرجاع' : '🗑 حذف'}</a>
+      </div>
+      <input data-anm="${j}" placeholder="✏️ اسم العرض (اختياري)" value="${esc(a.name)}" ${deleted ? 'disabled' : ''} />
+      <input data-ant="${j}" placeholder="📝 ملاحظة على هذا الملف (اختياري)" value="${esc(a.note || '')}" ${deleted ? 'disabled' : ''} />
+    </div>`;
+  }).join('');
+
+  html += (MEM.editNew || []).map((it, i) => {
+    const f = it.file;
+    return `<div class="pend-row">
+      <div class="pend-top"><span class="chip">📎 ${esc(f.name)} (${(f.size / 1048576).toFixed(1)}MB)</span><a href="#" data-newrm="${i}">✕</a></div>
+      <input data-newnm="${i}" placeholder="✏️ اسم العرض (اختياري)" value="${esc(it.name)}" />
+      <input data-newnt="${i}" placeholder="📝 ملاحظة على هذا الملف (اختياري)" value="${esc(it.note)}" />
+    </div>`;
+  }).join('');
+
+  cont.innerHTML = html || '<p class="muted">لا مرفقات — أضف صوراً أو فيديو أو صوت بالزر أدناه</p>';
+
+  cont.querySelectorAll('[data-attdel]').forEach(a => a.onclick = (ev) => {
+    ev.preventDefault();
+    const j = +a.getAttribute('data-attdel');
+    if (MEM.editDel.has(j)) MEM.editDel.delete(j); else MEM.editDel.add(j);
+    renderEditAtts(e);
+  });
+  cont.querySelectorAll('[data-anm]').forEach(inp => inp.oninput = () => { e.attachments[+inp.getAttribute('data-anm')].name = inp.value; });
+  cont.querySelectorAll('[data-ant]').forEach(inp => inp.oninput = () => { e.attachments[+inp.getAttribute('data-ant')].note = inp.value; });
+  cont.querySelectorAll('[data-newrm]').forEach(a => a.onclick = (ev) => { ev.preventDefault(); MEM.editNew.splice(+a.getAttribute('data-newrm'), 1); renderEditAtts(e); });
+  cont.querySelectorAll('[data-newnm]').forEach(inp => inp.oninput = () => { MEM.editNew[+inp.getAttribute('data-newnm')].name = inp.value; });
+  cont.querySelectorAll('[data-newnt]').forEach(inp => inp.oninput = () => { MEM.editNew[+inp.getAttribute('data-newnt')].note = inp.value; });
+}
+
+// استخراج الوسوم من النص (#وسم) — تدعم العربية واللاتينية والأرقام
+function extractTags(text) {
+  const m = (text || '').match(/#[\p{L}\p{N}_]+/gu) || [];
+  return [...new Set(m.map(t => t.slice(1)))]; // إزالة # وتجريد التكرار
+}
+function entryTags(e) {
+  return extractTags((e.title || '') + ' ' + (e.text || ''));
 }
 
 function renderEntries() {
   const q = ($('q-search').value || '').trim();
   const list = MEM.entries.filter(e =>
     (!MEM.filterDate || e.date === MEM.filterDate) &&
+    (!MEM.filterTag || entryTags(e).includes(MEM.filterTag)) &&
     (!q || (e.title + ' ' + e.text).includes(q))
   );
+  // شريط الوسوم: جمع كل الوسوم من كل اليوميات مع عدّاد، والنشط مظلّل
+  {
+    const counts = {};
+    for (const e of MEM.entries) for (const t of entryTags(e)) counts[t] = (counts[t] || 0) + 1;
+    const bar = $('tag-bar');
+    if (bar) {
+      const keys = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
+      bar.innerHTML = keys.length ? keys.map(t =>
+        `<button class="chip${MEM.filterTag === t ? ' sel' : ''}" data-tag="${esc(t)}">#${esc(t)} <span class="muted">${counts[t]}</span></button>`
+      ).join('') : '<span class="muted" style="font-size:12px">اكتب #وسم داخل النص ليظهر هنا</span>';
+      bar.querySelectorAll('[data-tag]').forEach(b => b.onclick = () => {
+        MEM.filterTag = MEM.filterTag === b.dataset.tag ? '' : b.dataset.tag;
+        renderEntries();
+      });
+    }
+  }
   $('entries').innerHTML = list.length ? '' : '<p class="muted">لا توجد يوميات بعد. أضف أول يومية بالأعلى ✍️</p>';
   for (const e of list) {
     const div = document.createElement('div');
@@ -1149,25 +1337,87 @@ function renderEntries() {
     $('entries').appendChild(div);
   }
   // الفتح/الطي + التعديل — المصغّرات والتحميل يعملان فقط لليوميات المفتوحة
-  $('entries').querySelectorAll('[data-toggle]').forEach(h => h.onclick = () => {
-    const id = h.dataset.toggle;
-    if (MEM.open.has(id)) { MEM.open.delete(id); if (MEM.editing === id) MEM.editing = null; }
-    else MEM.open.add(id);
+  $('entries').querySelectorAll('[data-tag]').forEach(b => b.onclick = () => {
+    MEM.filterTag = MEM.filterTag === b.dataset.tag ? '' : b.dataset.tag;
     renderEntries();
   });
-  $('entries').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { MEM.editing = b.dataset.edit; MEM.open.add(b.dataset.edit); renderEntries(); });
-  $('entries').querySelectorAll('[data-ecancel]').forEach(b => b.onclick = () => { MEM.editing = null; renderEntries(); });
+  $('entries').querySelectorAll('[data-toggle]').forEach(h => h.onclick = async () => {
+    const id = h.dataset.toggle;
+    if (MEM.open.has(id)) { MEM.open.delete(id); if (MEM.editing === id) MEM.editing = null; renderEntries(); }
+    else {
+      MEM.open.add(id);
+      renderEntries(); // فوري: مؤشر التحميل
+      const e = MEM.entries.find(x => x.id === id);
+      if (e && e.attachments === undefined) {
+        try { await ensureFull(e); } catch (err) { alert('تعذّر تحميل المرفقات: ' + err.message); }
+        renderEntries(); // المحتوى والأزرار — بعد وصول المرفقات فقط
+      }
+    }
+  });
+  $('entries').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { MEM.editing = b.dataset.edit; MEM.open.add(b.dataset.edit); MEM.editDel = new Set(); MEM.editNew = []; renderEntries(); });
+  $('entries').querySelectorAll('[data-ecancel]').forEach(b => b.onclick = () => { MEM.editing = null; MEM.editDel = new Set(); MEM.editNew = []; renderEntries(); });
+  if (MEM.editing) {
+    const ed = MEM.entries.find(x => x.id === MEM.editing);
+    if (ed) {
+      renderEditAtts(ed);
+      const ebtn = $('ee-addfiles'), einp = $('ee-fileinput');
+      if (ebtn && einp) {
+        ebtn.onclick = () => einp.click();
+        einp.onchange = () => {
+          for (const f of einp.files) MEM.editNew.push({ uid: 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), file: f, name: f.name, note: '' });
+          einp.value = '';
+          renderEditAtts(ed);
+        };
+      }
+    }
+  }
   $('entries').querySelectorAll('[data-esave]').forEach(b => b.onclick = async () => {
     const it = MEM.entries.find(x => x.id === b.dataset.esave);
     if (!it) return;
-    it.title = $('ee-title').value.trim() || '(بدون عنوان)';
-    it.date = $('ee-date').value || it.date;
-    it.mood = $('ee-mood').value;
-    it.text = $('ee-text').value.trim();
-    it.updatedAt = new Date().toISOString();
-    MEM.editing = null;
-    try { await persistEntries('journal: edit entry'); renderAll(); }
-    catch (err) { alert('خطأ: ' + err.message); }
+    b.disabled = true;
+    const oldText = b.textContent;
+    b.textContent = '⏳ جارٍ الحفظ...';
+    try {
+      const c = ctx();
+      // 1. حذف الملفات المعلّمة للحذف من الريبو (قبل تعديل السجل)
+      const toDeleteIdx = [...MEM.editDel].sort((x, y) => y - x);
+      const failedDel = [];
+      for (const j of toDeleteIdx) {
+        const a = it.attachments[j];
+        if (!a) continue;
+        const repoPaths = (a.chunked && a.parts?.length) ? a.parts : [a.path];
+        for (const p of repoPaths) {
+          try { await delPath(p, c.branch); }
+          catch (err) { if (!/404/.test(err.message || '')) failedDel.push(p); }
+        }
+      }
+      // 2. رفع الملفات الجديدة (إن وُجدت)
+      const newDate = $('ee-date').value || it.date;
+      const newAtts = [];
+      if (MEM.editNew.length) {
+        const prepared = await prepareItems(MEM.editNew, newDate, (m) => { b.textContent = m; });
+        for (let i = 0; i < prepared.length; i++) {
+          newAtts.push(await uploadPayload(prepared[i], prepared[i].bytes, c, (m) => { b.textContent = m; }, i + 1, prepared.length));
+        }
+      }
+      // 3. بناء المرفقات النهائية: الاحتفاظ بما لم يُحذف (مع الاسم/الملاحظة المعدّلة) + الجديد
+      it.attachments = [
+        ...(it.attachments || []).filter((a, j) => !MEM.editDel.has(j)),
+        ...newAtts
+      ];
+      it.title = $('ee-title').value.trim() || '(بدون عنوان)';
+      it.date = newDate;
+      it.mood = $('ee-mood').value;
+      it.text = $('ee-text').value.trim();
+      it.updatedAt = new Date().toISOString();
+      await putEntryFile(it.id, it, 'journal: edit entry'); // ملف اليومية أولاً ثم الفهرس
+      MEM.editing = null;
+      MEM.editDel = new Set();
+      MEM.editNew = [];
+      await persistIndex('journal: edit entry');
+      renderAll();
+      if (failedDel.length) alert('حُفظ التعديل، لكن تعذّر حذف ' + failedDel.length + ' ملف من الريبو:\n' + failedDel.join('\n'));
+    } catch (err) { alert('خطأ: ' + err.message); b.disabled = false; b.textContent = oldText; }
   });
   // لا تحميل تلقائي إطلاقاً — المصغّرات معروضة سلفاً، والضغط يجمّل الملف المطلوب وحده
   $('entries').querySelectorAll('.thumb-card').forEach(card => card.onclick = () => openCard(card));
@@ -1183,14 +1433,16 @@ function renderEntries() {
     b.disabled = true;
     try {
       const c = ctx();
-      // حذف ملفات الوسائط من الريبو أولاً (إن فشل ملف نكمل الباقي ثم نُبقي السجل)
+      // حذف ملفات الوسائط ثم ملف اليومية المستقل (إن فشل ملف نكمل الباقي ثم نُبقي السجل)
       const failed = [];
       for (const p of paths) {
         try { await delPath(p, c.branch); }
         catch (e) { if (!/404/.test(e.message || '')) failed.push(p); }
       }
+      try { await delPath(`data/entries/${id}.json`, c.branch); }
+      catch (e) { if (!/404/.test(e.message || '')) failed.push(`data/entries/${id}.json`); }
       MEM.entries = MEM.entries.filter(x => x.id !== id);
-      await persistEntries('journal: delete entry');
+      await persistIndex('journal: delete entry');
       renderAll();
       if (failed.length) alert(`حُذفت اليومية، لكن تعذّر حذف ${failed.length} ملف من الريبو (حاول حذفها يدوياً):\n` + failed.join('\n'));
     } catch (e) { alert('خطأ: ' + e.message); b.disabled = false; }

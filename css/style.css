@@ -68,7 +68,14 @@ button.danger-outline{border-color:var(--danger);color:var(--danger);background:
 #entry-card.drag-over{outline:2px dashed var(--primary);outline-offset:-6px}
 #att-count{font-size:12px;color:var(--muted)}
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
-.chip{background:var(--bg);border:1px solid var(--border);border-radius:20px;padding:4px 10px;font-size:12px}
+.chip{background:var(--bg);border:1px solid var(--border);border-radius:20px;padding:4px 10px;font-size:12px;cursor:pointer}
+.chip.sel{background:var(--primary);color:var(--primary-ink);border-color:var(--primary)}
 .footer{text-align:center;padding:18px;font-size:13px}
 #conn-dot{color:#c00}
 #conn-dot.ok{color:#1a9e34}
+/* وضع تعديل المرفقات داخل اليومية */
+.atts-edit h4{margin:14px 0 6px;font-size:15px}
+.att-thumb-sm{width:22px;height:22px;object-fit:cover;border-radius:4px;vertical-align:middle;margin-left:4px}
+.att-kind{font-size:16px;vertical-align:middle}
+.att-del{opacity:.5}
+.att-del .chip{text-decoration:line-through}
