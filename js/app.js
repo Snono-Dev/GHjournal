@@ -8,7 +8,7 @@ const SS = localStorage;
 // كل بيانات الدخول محفوظة محلياً بشكل دائم (لا تُمسح بإغلاق المتصفح، فقط بزر خروج). لا شيء آخر يُخزن.
 const S = { owner: 'gj_s_owner', repo: 'gj_s_repo', branch: 'gj_s_branch', token: 'gj_s_token', pwd: 'gj_s_pwd' };
 
-let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [] };
+let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null };
 
 // الرفع لا يستمر بعد إغلاق المتصفح (لا شيء يعمل بعد موت الصفحة) — لذا:
 // 1) نحذّر من إغلاق/تحديث التبويب أثناء الرفع. 2) إعادة الحفظ تُكمل من حيث توقفت (تتخطى المرفوع).
@@ -80,7 +80,9 @@ setInterval(() => {
 function applyTheme(t) {
   document.documentElement.dataset.theme = t;
   LS.setItem('gj_theme', t);
-  $('btn-theme').textContent = t === 'dark' ? '☀️' : '🌙';
+  const lbl = t === 'dark' ? '☀️' : '🌙';
+  $('btn-theme').textContent = lbl;
+  if ($('btn-theme2')) $('btn-theme2').textContent = lbl; // زر المظهر في تبويب الإعدادات
   // مزامنة لون شريط المتصفح/التطبيق المثبّت مع الثيم الحالي
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', t === 'dark' ? '#171310' : '#f6f1e7');
 }
@@ -229,7 +231,9 @@ $('btn-login').onclick = async () => {
 function logout() {
   try { MEM.blobs.forEach(u => { try { URL.revokeObjectURL(u); } catch {} }); } catch {}
   [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k));
-  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [] };
+  try { LS.removeItem('gj_index_cache'); } catch {} // آخر نسخة محفوظة محلياً تُمسح مع الخروج
+  try { LS.removeItem('gj_books_cache'); } catch {}
+  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null };
   location.reload();
 }
 $('btn-logout').onclick = logout;
@@ -664,6 +668,7 @@ async function persistIndex(msg) {
   try {
     const j = await put();
     MEM.sha = j.content.sha;
+    cacheIndex(wrapper); // الكاش يتبع آخر حفظ فعلي
   } catch (err) {
     if (!/GitHub (409|422)/.test(err.message || '')) throw err;
     // تعارض sha (جهاز آخر سبقك) — حدّث الـ sha وأعد المحاولة مرة واحدة
@@ -671,6 +676,7 @@ async function persistIndex(msg) {
     catch (e2) { if (!String(e2.message).includes('404')) throw err; }
     const j = await put();
     MEM.sha = j.content.sha;
+    cacheIndex(wrapper);
   }
 }
 
@@ -694,12 +700,116 @@ async function ensureFull(e) {
   return e;
 }
 
+// كاش محلي للفهرس — الحاوية نفسها كما هي (مشفّرة) لا نص صريح، ومشتقة بكلمة السر نفسها.
+// الغرض: أن تظهر القائمة والوسوم والتقويم والبحث دون إنترنت (آخر نسخة محفوظة على هذا الجهاز).
+// لا نخزّن شيئاً في اللحظة غير الضروري: الفهرس فقط — والملفات تبقى كما كانت (API أو لا شيء).
+function cacheRepoKey() { const c = ctx(); return `${c.owner}/${c.repo}`; }
+function cacheIndex(wrapperStr) {
+  try { LS.setItem('gj_index_cache', JSON.stringify({ repo: cacheRepoKey(), s: wrapperStr })); }
+  catch { try { LS.removeItem('gj_index_cache'); } catch {} } // تجاوز حصة localStorage → نفضّل بلا كاش
+}
+async function loadCachedIndex() {
+  let o;
+  try { o = JSON.parse(LS.getItem('gj_index_cache') || 'null'); } catch { return false; }
+  if (!o || !o.s || o.repo !== cacheRepoKey()) return false; // دفعة ريبو مختلف → لا نعرض محتوى الغير
+  try {
+    const arr = await decJSON(o.s);
+    if (!Array.isArray(arr) || !arr.length) return false;
+    MEM.entries = arr.map(x => ({ ...x, attachments: undefined, bundle: undefined }));
+    return true;
+  } catch { return false; } // ملح مختلف أو ملف تالف → لا نعرض بيانات خاطئة
+}
+
+// ---------- الكتب: حاويات تجمع يومياتها بقواعد (data/books.json — مشفّر) ----------
+// شكل الكتاب: { id, name, desc?, tag?, from?, to?, manual?: [entryIds] }
+// الانضمام بمنطق «أو»: وسم مطابق أو تاريخ داخل النطاق أو تعيين يدوي — ويومية قد تنضم لعدة كتب.
+// لا يُكتب شيء داخل ملفات اليوميات: كل شيء هنا → تغيير القواعد فوري وبلا إعادة حفظ أي يومية.
+function normalizeBook(b) { return { ...b, manual: Array.isArray(b.manual) ? b.manual : [] }; }
+function inDateRange(b, date) {
+  if (!b.from && !b.to) return false;
+  if (!date) return false;
+  if (b.from && date < b.from) return false;
+  if (b.to && date > b.to) return false;
+  return true;
+}
+function bookHasEntry(b, e) {
+  if (!b || !e) return false;
+  if ((b.manual || []).includes(e.id)) return true;
+  if (b.tag && entryTags(e).includes(b.tag)) return true;
+  return inDateRange(b, e.date);
+}
+// عضوية القواعد فقط (بلا اليدوي) — لعرض «عضو تلقائياً» في نماذج التعديل
+function bookRuleMember(b, e) {
+  if (!b || !e) return false;
+  if (b.tag && entryTags(e).includes(b.tag)) return true;
+  return inDateRange(b, e.date);
+}
+function bookEntries(b) { return MEM.entries.filter(e => bookHasEntry(b, e)); }
+function bookStats(b) {
+  const dates = bookEntries(b).map(e => e.date).filter(Boolean).sort();
+  return { n: dates.length, from: dates[0] || '', to: dates[dates.length - 1] || '' };
+}
+function cacheBooks(wrapperStr) {
+  try { LS.setItem('gj_books_cache', JSON.stringify({ repo: cacheRepoKey(), s: wrapperStr })); }
+  catch { try { LS.removeItem('gj_books_cache'); } catch {} }
+}
+async function loadCachedBooks() {
+  let o;
+  try { o = JSON.parse(LS.getItem('gj_books_cache') || 'null'); } catch { return false; }
+  if (!o || !o.s || o.repo !== cacheRepoKey()) return false;
+  try {
+    const arr = await decJSON(o.s);
+    if (!Array.isArray(arr)) return false;
+    MEM.books = arr.map(normalizeBook);
+    return true;
+  } catch { return false; }
+}
+async function loadBooks() {
+  const c = ctx();
+  try {
+    const j = await gh(`data/books.json?ref=${encodeURIComponent(c.branch)}`);
+    MEM.booksSha = j.sha;
+    const raw = new TextDecoder().decode(b64d(j.content));
+    const arr = await decJSON(raw);
+    MEM.books = (Array.isArray(arr) ? arr : []).map(normalizeBook);
+    cacheBooks(raw);
+  } catch (e) {
+    MEM.booksSha = null;
+    if (String(e.message).includes('404')) { MEM.books = []; return; } // أول استخدام — لا كتب بعد
+    await loadCachedBooks().catch(() => {}); // خطأ شبكة/معدل — الكاش المحلي يعوض إن وُجد
+  }
+}
+async function persistBooks(msg) {
+  const c = ctx();
+  const wrapper = await encJSON(MEM.books);
+  const content = b64e(new TextEncoder().encode(wrapper));
+  const put = async () => {
+    const body = { message: msg, content, branch: c.branch };
+    if (MEM.booksSha) body.sha = MEM.booksSha;
+    return gh('data/books.json', { method: 'PUT', body: JSON.stringify(body) });
+  };
+  try {
+    const j = await put();
+    MEM.booksSha = j.content.sha;
+    cacheBooks(wrapper);
+  } catch (err) {
+    if (!/GitHub (409|422)/.test(err.message || '')) throw err; // تعارض sha (جهاز آخر سبقك) — sha جديد ثم إعادة مرة واحدة
+    try { const meta = await gh(`data/books.json?ref=${encodeURIComponent(c.branch)}`); MEM.booksSha = meta.sha; }
+    catch (e2) { if (!String(e2.message).includes('404')) throw err; }
+    const j = await put();
+    MEM.booksSha = j.content.sha;
+    cacheBooks(wrapper);
+  }
+}
+
 async function loadEntries() {
   const c = ctx();
   try {
     const j = await gh(`data/index.json?ref=${encodeURIComponent(c.branch)}`);
     MEM.sha = j.sha;
-    const arr = await decJSON(new TextDecoder().decode(b64d(j.content)));
+    const raw = new TextDecoder().decode(b64d(j.content));
+    const arr = await decJSON(raw);
+    cacheIndex(raw); // آخر نسخة سليمة → لتعمل بدون إنترنت
     MEM.entries = (Array.isArray(arr) ? arr : []).map(x => ({ ...x, attachments: undefined, bundle: undefined }));
     setConn(true);
   } catch (e) {
@@ -716,6 +826,7 @@ async function loadEntries() {
       return e ? ensureFull(e).catch(() => {}) : null;
     }));
   }
+  await loadBooks().catch(() => {}); // الكتب — فشلها لا يمنع عرض اليوميات
   MEM.loaded = true;
   renderAll();
 }
@@ -906,7 +1017,7 @@ async function uploadPrepared(prepared, c, prog) {
 
 function clearEntryForm() {
   $('f-title').value = $('f-text').value = '';
-  MEM.pending = []; MEM.blobs.delete('__rec');
+  MEM.pending = []; MEM.blobs.delete('__rec'); MEM.formBooks = null;
   try { const rp = $('rec-preview'); if (rp.src && rp.src.startsWith('blob:')) URL.revokeObjectURL(rp.src); rp.removeAttribute('src'); } catch {}
   $('rec-preview').classList.add('hidden');
   renderPending();
@@ -937,7 +1048,7 @@ $('btn-save-entry').onclick = async () => {
         files.push({ path: p.path, src: p.src, kind: p.kind, mime: p.mime, size: p.bytes.length, thumb: p.thumb, tw: p.tw, th: p.th, dur: p.dur, note: p.note, blob: new Blob([p.bytes], { type: 'application/octet-stream' }), enc: false });
         try { URL.revokeObjectURL(p.url); } catch {}
       }
-      await outboxPut({ id: 'q' + Date.now(), date, title: title || '(بدون عنوان)', text: text || '', mood, createdAt: new Date().toISOString(), files, status: 'pending', error: '' });
+      await outboxPut({ id: 'q' + Date.now(), date, title: title || '(بدون عنوان)', text: text || '', mood, createdAt: new Date().toISOString(), books: [...(MEM.formBooks || [])], files, status: 'pending', error: '' });
       clearEntryForm();
       prog('حُفظ محلياً 📥 — سيُشفّر ويُرفع تلقائياً عند عودة الاتصال');
       renderOutbox();
@@ -951,10 +1062,20 @@ $('btn-save-entry').onclick = async () => {
     await putEntryFile(entryObj.id, entryObj, `journal: new entry ${date}`, true); // ملف اليومية أولاً
     MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts }); // والكامل في الذاكرة — يُعرض فوراً
     await persistIndex(`journal: new entry ${date}`);
+    // تعيين الكتب اليدوية (إن اختيرت) — بعد نجاح اليومية، وفشلها لا يبطل الحفظ
+    let bookNote = '';
+    if (MEM.formBooks && MEM.formBooks.size) {
+      for (const bid of MEM.formBooks) {
+        const bk = MEM.books.find(x => x.id === bid);
+        if (bk && !(bk.manual || []).includes(entryObj.id)) bk.manual.push(entryObj.id);
+      }
+      try { await persistBooks('journal: assign entry to books'); }
+      catch (err) { bookNote = ' — ⚠️ تعذّر تحديث الكتب: ' + err.message; }
+    }
     clearEntryForm();
     // إزالة المرفوعات من الذاكرة فوراً — المصغّرات تكفي للعرض، والكامل يُحمّل عند الضغط عليه
     for (const a of atts) dropBlob(a.path);
-    prog('تم الحفظ في GitHub ✅ — المرفوعات أُزيلت من الذاكرة، اضغط أي مصغّر للعرض (يُحذف تلقائياً بعد 24 ساعة)');
+    prog('تم الحفظ في GitHub ✅ — المرفوعات أُزيلت من الذاكرة، اضغط أي مصغّر للعرض (يُحذف تلقائياً بعد 24 ساعة)' + bookNote);
     renderAll();
   } catch (e) { prog('خطأ: ' + e.message + ' — اضغط حفظ مجدداً وسيُكمل من حيث توقف (المرفوع يُتخطى)', true); }
   finally { uploading = false; }
@@ -1001,7 +1122,7 @@ async function outboxList() {
   } catch { return []; }
 }
 
-async function renderOutbox() {
+async function renderOutbox(fromEdit) {
   const card = $('outbox-card');
   if (!card) return;
   let items = [];
@@ -1011,20 +1132,176 @@ async function renderOutbox() {
   if (!items.length) return;
   $('outbox-info').textContent = navigator.onLine
     ? 'متصل — جارٍ الرفع التلقائي...' : 'غير متصل — محفوظة على هذا الجهاز وستُرفع تلقائياً عند عودة الإنترنت';
+  // أثناء تعديل يومية لا نعيد بناء القائمة (يفقد النموذج تركيزه ونصه) — إلا إذا طلبته عملية التعديل نفسها
+  if (MEM.qedit && !fromEdit) return;
   $('outbox-list').innerHTML = items.map(it => {
+    if (MEM.qedit === it.id && MEM.qdraft) return outboxEditHTML(MEM.qdraft);
     const st = it.status === 'uploading' ? '⏳ يُرفع...' : it.status === 'failed' ? `⚠️ فشل: ${esc(it.error || '')}` : (it.enc === false || (it.files || []).some(f => !f.enc) ? '📥 محفوظة محلياً (غير مشفرة بعد)' : '📥 محفوظة محلياً (مشفرة)');
     return `<div class="pend-row">
       <div class="pend-top"><strong>${esc(it.title)}</strong><span class="muted">${esc(it.date)} • ${it.files.length} ملفات</span></div>
       <div class="muted">${st}</div>
-      <div class="row"><button data-sync="${it.id}">↻ رفع الآن</button><button data-qdel="${it.id}">🗑 حذف</button></div>
+      <div class="row">${it.status === 'uploading' ? '' : `<button data-qedit="${it.id}">✏️ تعديل</button>`}<button data-sync="${it.id}">↻ رفع الآن</button><button data-qdel="${it.id}">🗑 حذف</button></div>
     </div>`;
   }).join('');
   $('outbox-list').querySelectorAll('[data-sync]').forEach(b => b.onclick = () => syncOutbox(false, b.dataset.sync));
   $('outbox-list').querySelectorAll('[data-qdel]').forEach(b => b.onclick = async () => {
     if (!confirm('حذف هذه اليومية من قائمة الانتظار؟ (لن تُرفع — انتبه: ما رُفع جزئياً يبقى في الريبو)')) return;
+    if (MEM.qedit === b.dataset.qdel) closeOutboxEdit();
     await outboxDel(b.dataset.qdel);
-    renderOutbox();
+    renderOutbox(true);
   });
+  $('outbox-list').querySelectorAll('[data-qedit]').forEach(b => b.onclick = () => openOutboxEdit(b.dataset.qedit));
+  if (MEM.qedit) wireOutboxEdit();
+}
+
+// ---------- تعديل يومية في قائمة الانتظار (قبل رفعها) ----------
+// نسخة العمل (qdraft) تُحدَّث فورياً وتُحفظ تلقائياً محلياً — إغلاق المتصفح لا يضيّع تعديلاً.
+// إلغاء = استعادة النسخة الأصلية (qorig) كما كانت قبل فتح التعديل.
+function closeOutboxEdit() {
+  if (MEM.qtimer) { clearTimeout(MEM.qtimer); MEM.qtimer = null; }
+  MEM.qedit = null;
+  MEM.qdraft = null;
+  MEM.qorig = null;
+}
+async function openOutboxEdit(id) {
+  if (syncing) return alert('جارٍ رفع الآن — انتظر انتهائه ثم عدّل');
+  let it;
+  try { it = (await outboxList()).find(x => x.id === id); } catch {}
+  if (!it) return;
+  MEM.qedit = id;
+  MEM.qdraft = { ...it, files: [...(it.files || [])], books: [...(it.books || [])] }; // نسخة عمل — الإلغاء يهملها
+  MEM.qorig = it; // لاستعادتها عند الإلغاء
+  renderOutbox(true);
+}
+
+// رقائق الكتب في تعديل القائمة — القواعد تُقيَّم على مسودة اليومية (لا معرّف لها بعد الرفع)
+function outboxBookChips(d) {
+  if (!MEM.books.length) return '';
+  const pseudo = { id: '', date: d.date, title: d.title, text: d.text };
+  return '<span class="muted" style="width:100%">📚 الكتب:</span>' + MEM.books.map(b => {
+    if (bookRuleMember(b, pseudo)) return `<span class="chip sel" title="عضو تلقائياً بقاعدة الكتاب (وسم أو تواريخ)">📚 ${esc(b.name)} ✓</span>`;
+    const on = (d.books || []).includes(b.id);
+    return `<button type="button" class="chip${on ? ' sel' : ''}" data-qb="${b.id}">📚 ${esc(b.name)}${on ? ' ✕' : ' ＋'}</button>`;
+  }).join('');
+}
+
+function outboxEditHTML(d) {
+  const moods = ['', '😊 سعيد', '😐 عادي', '😔 حزين', '🤩 متحمس', '😴 متعب'];
+  return `<div class="pend-row">
+    <div class="pend-top"><strong>✏️ تعديل محلي (لم تُرفع بعد)</strong><span class="muted">${d.files.length} ملفات</span></div>
+    <div class="grid2">
+      <label>التاريخ<input type="date" id="q-date" value="${esc(d.date)}" /></label>
+      <label>المزاج<select id="q-mood">${moods.map(m => `<option value="${esc(m)}"${d.mood === m ? ' selected' : ''}>${m || '—'}</option>`).join('')}</select></label>
+    </div>
+    <label>العنوان<input id="q-title" value="${esc(d.title)}" /></label>
+    <label>النص<textarea id="q-text" rows="3">${esc(d.text)}</textarea></label>
+    <div class="chips">${outboxBookChips(d)}</div>
+    <div class="muted">📎 المرفقات — أضف أو احذف، ويمكن تعديل اسم العرض وملاحظته:</div>
+    <div id="q-files">${d.files.map((f, i) => `<div class="pend-row">
+      <div class="pend-top"><span class="chip">${f.kind === 'image' ? '🖼️' : f.kind === 'video' ? '🎬' : '🔊'} ${esc(f.name)} • ${((f.size || 0) / 1048576).toFixed(1)}MB</span><a href="#" data-qrm="${i}">✕ حذف</a></div>
+      <input data-qfn="${i}" placeholder="✏️ اسم العرض (اختياري)" value="${esc(f.name || '')}" />
+      <input data-qnt="${i}" placeholder="📝 ملاحظة على هذا الملف (اختياري)" value="${esc(f.note || '')}" />
+    </div>`).join('') || '<p class="muted">لا مرفقات — يومية نصية فقط.</p>'}</div>
+    <div class="row">
+      <button id="q-addfiles">＋ إرفاق ملفات</button>
+      <input type="file" id="q-fileinput" multiple accept="image/*,video/*,audio/*" class="hidden" />
+      <button id="q-save" class="primary">💾 حفظ التعديل</button>
+      <button id="q-cancel">إلغاء</button>
+    </div>
+    <p class="muted" id="q-status">يُحفظ كل تعديل تلقائياً في هذا الجهاز — <b>💾 حفظ</b> ينهي ويُرفع فوراً إن كنت متصلًا، و<b>إلغاء</b> يعيد اليومية كما كانت قبل التعديل.</p>
+  </div>`;
+}
+
+function wireOutboxEdit() {
+  const d = MEM.qdraft;
+  if (!d) return;
+  // حفظ تلقائي مؤجّل لتعديلات النص — يمنع ضياع الكتابة بإغلاق المتصفح فجأة
+  const flushTimer = () => { if (MEM.qtimer) { clearTimeout(MEM.qtimer); MEM.qtimer = null; } };
+  const scheduleSave = () => {
+    flushTimer();
+    MEM.qtimer = setTimeout(() => { MEM.qtimer = null; outboxPut(d).catch(() => {}); }, 700);
+  };
+  // الحقول: التحديث في نسخة العمل عند كل ضغطة مفتاح (بلا إعادة بناء — لا يضيع التركيز)
+  ['q-date', 'q-mood', 'q-title', 'q-text'].forEach(id => {
+    const el = $(id);
+    if (el) el.oninput = el.onchange = () => { d[id.slice(2)] = el.value; scheduleSave(); };
+  });
+  $('outbox-list').querySelectorAll('[data-qrm]').forEach(a => a.onclick = async (e) => {
+    e.preventDefault();
+    if (!confirm('حذف هذا المرفق من اليومية؟')) return;
+    d.files.splice(+a.dataset.qrm, 1);
+    flushTimer();
+    try { await outboxPut(d); } catch {}
+    renderOutbox(true);
+  });
+  $('outbox-list').querySelectorAll('[data-qfn]').forEach(inp => inp.oninput = () => { d.files[+inp.dataset.qfn].name = inp.value; scheduleSave(); });
+  $('outbox-list').querySelectorAll('[data-qnt]').forEach(inp => inp.oninput = () => { d.files[+inp.dataset.qnt].note = inp.value; scheduleSave(); });
+  $('outbox-list').querySelectorAll('[data-qb]').forEach(c => c.onclick = () => {
+    d.books = d.books || [];
+    const i = d.books.indexOf(c.dataset.qb);
+    i >= 0 ? d.books.splice(i, 1) : d.books.push(c.dataset.qb);
+    flushTimer();
+    outboxPut(d).catch(() => {});
+    renderOutbox(true);
+  });
+  const addb = $('q-addfiles'), finp = $('q-fileinput');
+  if (addb && finp) {
+    addb.onclick = () => finp.click();
+    finp.onchange = async () => {
+      const fs = [...finp.files];
+      finp.value = '';
+      if (!fs.length) return;
+      addb.disabled = true;
+      const st = $('q-status');
+      try {
+        // نفس معالجة الحفظ العادية (ضغط + مصغّر) — تعمل دون إنترنت لأنها من المتصفح وحده
+        const newItems = fs.map(f => ({ uid: 'f' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7), file: f, name: f.name, note: '' }));
+        const prepared = await prepareItems(newItems, d.date || todayISO(), (m) => { if (st) st.textContent = m; });
+        for (const p of prepared) {
+          d.files.push({ path: p.path, src: p.src, kind: p.kind, mime: p.mime, size: p.bytes.length, thumb: p.thumb, tw: p.tw, th: p.th, dur: p.dur, note: p.note, blob: new Blob([p.bytes], { type: 'application/octet-stream' }), enc: false });
+          try { URL.revokeObjectURL(p.url); } catch {}
+        }
+        flushTimer();
+        await outboxPut(d); // الملفات المضافة تُحفظ فوراً (معالجة ثقيلة لا تُهمل)
+        if (st) st.textContent = '✅ أُضيفت الملفات وحُفظت محلياً';
+        renderOutbox(true);
+      } catch (err) {
+        if (st) st.textContent = '⚠️ ' + err.message;
+        addb.disabled = false;
+      }
+    };
+  }
+  const sv = $('q-save');
+  if (sv) sv.onclick = async () => {
+    d.date = $('q-date').value || d.date || todayISO();
+    d.mood = $('q-mood').value;
+    d.title = $('q-title').value.trim() || '(بدون عنوان)';
+    d.text = $('q-text').value;
+    if (!d.title && !d.text && !d.files.length) return alert('لا يمكن حفظ يومية فارغة');
+    sv.disabled = true;
+    const old = sv.textContent;
+    sv.textContent = '⏳ جارٍ الحفظ...';
+    try {
+      d.status = 'pending'; d.error = ''; // كانت فشلت؟ تُعاد محاولة رفعها بعد الحفظ
+      flushTimer();
+      await outboxPut(d);
+      closeOutboxEdit();
+      renderOutbox(true);
+      if (navigator.onLine) syncOutbox(false, d.id); // متصل → تُرفع فوراً كما لو حُفظت للتو
+    } catch (err) {
+      alert('تعذّر الحفظ: ' + err.message);
+      sv.disabled = false;
+      sv.textContent = old;
+    }
+  };
+  const cc = $('q-cancel');
+  if (cc) cc.onclick = async () => {
+    const orig = MEM.qorig;
+    closeOutboxEdit();
+    // استعادة الأصل: ما كُتب تلقائياً أثناء التعديل يُلغى (إن فشلت الاستعادة يبقى المحدث — والنص الأصلي في الريبو لم يُمس)
+    if (orig) { try { await outboxPut(orig); } catch {} }
+    renderOutbox(true);
+  };
 }
 
 let syncing = false;
@@ -1044,6 +1321,7 @@ async function syncOutbox(auto, onlyId) {
   try { await getKey(); } catch (e) { syncing = false; renderOutbox(); return; }
   for (const it of items) {
     if (!navigator.onLine) break;
+    if (MEM.qedit === it.id) continue; // قيد التعديل الآن — تُرفع بعد حفظها (أو تبقى إن أُلغي التعديل)
     it.status = 'uploading'; it.error = '';
     await outboxPut(it); renderOutbox();
     try {
@@ -1058,6 +1336,14 @@ async function syncOutbox(auto, onlyId) {
       await putEntryFile(entryObj.id, entryObj, `journal: sync offline ${it.date}`, true);
       MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts });
       await persistIndex(`journal: sync offline ${it.date}`);
+      // الكتب التي اختيرت أثناء الحفظ المحلي — تُطبَّق الآن بمعرّف اليومية الحقيقي
+      if (it.books && it.books.length) {
+        for (const bid of it.books) {
+          const bk = MEM.books.find(x => x.id === bid);
+          if (bk && !(bk.manual || []).includes(entryObj.id)) bk.manual.push(entryObj.id);
+        }
+        await persistBooks('journal: sync offline assign books').catch(() => {}); // اليومية رُفعت — فشل الكتب لا يُعيد الرفع (يمنع التكرار)
+      }
       await outboxDel(it.id);
     } catch (e) {
       it.status = 'failed'; it.error = String(e.message || e).slice(0, 120);
@@ -1089,7 +1375,7 @@ window.addEventListener('online', goOnlineRefresh);
 window.addEventListener('offline', () => renderOutbox());
 
 // ---------- عرض + تقويم + بحث ----------
-function renderAll() { renderCalendar(); renderEntries(); }
+function renderAll() { renderCalendar(); renderEntries(); renderFormBooks(); }
 
 function renderCalendar() {
   const cur = MEM.calCursor, y = cur.getFullYear(), m = cur.getMonth();
@@ -1117,6 +1403,25 @@ $('cal-next').onclick = () => { MEM.calCursor.setMonth(MEM.calCursor.getMonth() 
 $('q-search').oninput = renderEntries;
 $('q-date').onchange = (e) => { MEM.filterDate = e.target.value; renderEntries(); };
 $('btn-reload').onclick = async () => { try { await loadEntries(); } catch (e) { alert(e.message); } };
+$('btn-tags').onclick = () => {
+  const hidden = LS.getItem('gj_tags_hidden') === '1';
+  try { LS.setItem('gj_tags_hidden', hidden ? '0' : '1'); } catch {}
+  renderEntries();
+};
+
+// ---------- معالجات تبويب الإعدادات ----------
+$('btn-theme2').onclick = () => $('btn-theme').click(); // نفس مفتاح الثيم في الشريط العلوي
+$('btn-clear-cache').onclick = () => {
+  if (!confirm('مسح نسخة اليوميات المحفوظة محلياً؟ لن تُعرض يومياتك ووسومها دون إنترنت حتى أول تحديث ناجح. بيانات الريبو لا تُمس.')) return;
+  try { LS.removeItem('gj_index_cache'); } catch {}
+  renderSettings();
+};
+$('btn-reload2').onclick = async () => {
+  const b = $('btn-reload2'), old = b.textContent;
+  b.disabled = true; b.textContent = '⏳ جارٍ التحديث...';
+  try { await loadEntries(); renderSettings(); } catch (e) { alert(e.message); }
+  b.disabled = false; b.textContent = old;
+};
 
 function paintFullHTML(kind, name, url, note) {
   // عرض مضمّن داخل المتصفح + زر تنزيل لفتح الملف في عارض/معرض الهاتف
@@ -1232,6 +1537,17 @@ function entryHTML(e) {
     <div class="row">${(e.bundle?.files?.length || e.attachments?.length) ? `<button data-all="${e.id}">▶ تحميل الكل</button>` : ''}<button data-edit="${e.id}">✏️ تعديل</button><button data-dl="${e.id}">⬇️ تنزيل ZIP</button><button data-del="${e.id}">🗑 حذف اليومية</button></div>
   </div>`;
 }
+// رقائق الكتب داخل تعديل يومية: أعضاء القواعد مقفلون (✓ تلقائي) واليدوي قابل للتبديل — يُطبَّق عند الحفظ
+function bookChipsForEntry(e) {
+  if (!MEM.books.length) return '';
+  const manual = MEM.editBooks || new Set();
+  return '<span class="muted" style="width:100%">📚 الكتب:</span>' + MEM.books.map(b => {
+    if (bookRuleMember(b, e)) return `<span class="chip sel" title="عضو تلقائياً بقاعدة الكتاب (وسم أو نطاق تواريخ)">📚 ${esc(b.name)} ✓</span>`;
+    const on = manual.has(b.id);
+    return `<button type="button" class="chip${on ? ' sel' : ''}" data-eb="${b.id}">📚 ${esc(b.name)}${on ? ' ✕' : ' ＋'}</button>`;
+  }).join('');
+}
+
 function entryEditHTML(e) {
   const moods = ['', '😊 سعيد', '😐 عادي', '😔 حزين', '🤩 متحمس', '😴 متعب'];
   return `<div class="entry-body">
@@ -1241,6 +1557,7 @@ function entryEditHTML(e) {
       <label>المزاج<select id="ee-mood">${moods.map(m => `<option value="${esc(m)}"${e.mood === m ? ' selected' : ''}>${m || '—'}</option>`).join('')}</select></label>
     </div>
     <label>ملاحظات<textarea id="ee-text" rows="4">${esc(e.text)}</textarea></label>
+    <div class="chips" id="ee-books">${bookChipsForEntry(e)}</div>
 
     <div class="atts-edit">
       <h4>📎 المرفقات</h4>
@@ -1306,23 +1623,60 @@ function entryTags(e) {
   return extractTags((e.title || '') + ' ' + (e.text || ''));
 }
 
+// قائمة الكتب في صف البحث — مع عدد يوميات كل كتاب (من الفهرس بلا طلب)
+function renderBookFilter() {
+  const sel = $('q-book');
+  if (!sel) return;
+  if (MEM.filterBook && !MEM.books.some(b => b.id === MEM.filterBook)) MEM.filterBook = '';
+  sel.innerHTML = '<option value="">📚 كل الكتب</option>' + MEM.books.map(b =>
+    `<option value="${esc(b.id)}"${MEM.filterBook === b.id ? ' selected' : ''}>📚 ${esc(b.name)} (${bookStats(b).n})</option>`
+  ).join('');
+}
+$('q-book').onchange = () => { MEM.filterBook = $('q-book').value; renderEntries(); };
+
+// رقائق اختيار الكتب في نموذج اليومية الجديدة (تعيين يدوي — كتب الوسوم/التواريخ تنضم تلقائياً أصلاً)
+function renderFormBooks() {
+  const box = $('f-books');
+  if (!box) return;
+  if (!MEM.books.length) { box.classList.add('hidden'); box.innerHTML = ''; return; }
+  box.classList.remove('hidden');
+  box.innerHTML = '<span class="muted" style="width:100%">📚 الكتب (اختياري — تعيين يدوي لليومية الجديدة):</span>' +
+    MEM.books.map(b => `<button type="button" class="chip${MEM.formBooks && MEM.formBooks.has(b.id) ? ' sel' : ''}" data-fb="${b.id}">📚 ${esc(b.name)}</button>`).join('');
+}
+$('f-books').onclick = (ev) => {
+  const c = ev.target.closest('[data-fb]');
+  if (!c) return;
+  MEM.formBooks = MEM.formBooks || new Set();
+  MEM.formBooks.has(c.dataset.fb) ? MEM.formBooks.delete(c.dataset.fb) : MEM.formBooks.add(c.dataset.fb);
+  renderFormBooks();
+};
+
 function renderEntries() {
+  renderBookFilter();
   const q = ($('q-search').value || '').trim();
+  const fb = MEM.filterBook ? MEM.books.find(b => b.id === MEM.filterBook) : null;
   const list = MEM.entries.filter(e =>
     (!MEM.filterDate || e.date === MEM.filterDate) &&
     (!MEM.filterTag || entryTags(e).includes(MEM.filterTag)) &&
+    (!fb || bookHasEntry(fb, e)) &&
     (!q || (e.title + ' ' + e.text).includes(q))
   );
   // شريط الوسوم: جمع كل الوسوم من كل اليوميات مع عدّاد، والنشط مظلّل
+  // يمكن إخفاؤه (زر 🏷️) — يُحفظ الاختيار، وحين مخفي لا يُظهر سوى الوسم النشط وحده كي يُلغى
   {
     const counts = {};
     for (const e of MEM.entries) for (const t of entryTags(e)) counts[t] = (counts[t] || 0) + 1;
     const bar = $('tag-bar');
+    const hidden = LS.getItem('gj_tags_hidden') === '1';
+    const tbtn = $('btn-tags');
+    if (tbtn) tbtn.classList.toggle('on', !hidden);
     if (bar) {
       const keys = Object.keys(counts).sort((a, b) => counts[b] - counts[a]);
-      bar.innerHTML = keys.length ? keys.map(t =>
-        `<button class="chip${MEM.filterTag === t ? ' sel' : ''}" data-tag="${esc(t)}">#${esc(t)} <span class="muted">${counts[t]}</span></button>`
-      ).join('') : '<span class="muted" style="font-size:12px">اكتب #وسم داخل النص ليظهر هنا</span>';
+      const visible = hidden ? (MEM.filterTag ? [MEM.filterTag] : []) : keys;
+      bar.classList.toggle('hidden', hidden && !MEM.filterTag);
+      bar.innerHTML = visible.length ? visible.map(t =>
+        `<button class="chip${MEM.filterTag === t ? ' sel' : ''}" data-tag="${esc(t)}">#${esc(t)}${hidden ? ' ✕' : ` <span class="muted">${counts[t] || 0}</span>`}</button>`
+      ).join('') : (hidden ? '' : '<span class="muted" style="font-size:12px">اكتب #وسم داخل النص ليظهر هنا</span>');
       bar.querySelectorAll('[data-tag]').forEach(b => b.onclick = () => {
         MEM.filterTag = MEM.filterTag === b.dataset.tag ? '' : b.dataset.tag;
         renderEntries();
@@ -1354,12 +1708,17 @@ function renderEntries() {
       }
     }
   });
-  $('entries').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { MEM.editing = b.dataset.edit; MEM.open.add(b.dataset.edit); MEM.editDel = new Set(); MEM.editNew = []; renderEntries(); });
-  $('entries').querySelectorAll('[data-ecancel]').forEach(b => b.onclick = () => { MEM.editing = null; MEM.editDel = new Set(); MEM.editNew = []; renderEntries(); });
+  $('entries').querySelectorAll('[data-edit]').forEach(b => b.onclick = () => { MEM.editing = b.dataset.edit; MEM.open.add(b.dataset.edit); MEM.editDel = new Set(); MEM.editNew = []; MEM.editBooks = new Set(MEM.books.filter(x => (x.manual || []).includes(b.dataset.edit)).map(x => x.id)); renderEntries(); });
+  $('entries').querySelectorAll('[data-ecancel]').forEach(b => b.onclick = () => { MEM.editing = null; MEM.editDel = new Set(); MEM.editNew = []; MEM.editBooks = null; renderEntries(); });
   if (MEM.editing) {
     const ed = MEM.entries.find(x => x.id === MEM.editing);
     if (ed) {
       renderEditAtts(ed);
+      $('entries').querySelectorAll('[data-eb]').forEach(c => c.onclick = () => {
+        MEM.editBooks.has(c.dataset.eb) ? MEM.editBooks.delete(c.dataset.eb) : MEM.editBooks.add(c.dataset.eb);
+        const box = $('ee-books');
+        if (box) box.innerHTML = bookChipsForEntry(ed);
+      });
       const ebtn = $('ee-addfiles'), einp = $('ee-fileinput');
       if (ebtn && einp) {
         ebtn.onclick = () => einp.click();
@@ -1415,8 +1774,26 @@ function renderEntries() {
       MEM.editDel = new Set();
       MEM.editNew = [];
       await persistIndex('journal: edit entry');
+      // تطبيق فرق الكتب اليدوية (عضوية الوسم/النطاق تلقائية ولا تحتاج تخزيناً)
+      const manualWant = MEM.editBooks || new Set();
+      let booksChanged = false;
+      for (const bk of MEM.books) {
+        const has = (bk.manual || []).includes(it.id);
+        const want = manualWant.has(bk.id);
+        if (has && !want) { bk.manual = bk.manual.filter(x => x !== it.id); booksChanged = true; }
+        else if (!has && want) { bk.manual.push(it.id); booksChanged = true; }
+      }
+      MEM.editBooks = null;
+      let bookNote = '';
+      if (booksChanged) {
+        try { await persistBooks('journal: edit entry books'); }
+        catch (e2) { bookNote = '⚠️ حُفظ اليومية، لكن تعذّر تحديث الكتب في الريبو: ' + e2.message; }
+      }
       renderAll();
-      if (failedDel.length) alert('حُفظ التعديل، لكن تعذّر حذف ' + failedDel.length + ' ملف من الريبو:\n' + failedDel.join('\n'));
+      let alertMsg = '';
+      if (failedDel.length) alertMsg = 'حُفظ التعديل، لكن تعذّر حذف ' + failedDel.length + ' ملف من الريبو:\n' + failedDel.join('\n');
+      if (bookNote) alertMsg += (alertMsg ? '\n' : '') + bookNote;
+      if (alertMsg) alert(alertMsg);
     } catch (err) { alert('خطأ: ' + err.message); b.disabled = false; b.textContent = oldText; }
   });
   // لا تحميل تلقائي إطلاقاً — المصغّرات معروضة سلفاً، والضغط يجمّل الملف المطلوب وحده
@@ -1442,6 +1819,12 @@ function renderEntries() {
       try { await delPath(`data/entries/${id}.json`, c.branch); }
       catch (e) { if (!/404/.test(e.message || '')) failed.push(`data/entries/${id}.json`); }
       MEM.entries = MEM.entries.filter(x => x.id !== id);
+      // إزالة اليومية من الكتب اليدوية (عضويتها التلقائية تزول تلقائياً مع اختفائها)
+      let booksChanged = false;
+      for (const bk of MEM.books) {
+        if ((bk.manual || []).includes(id)) { bk.manual = bk.manual.filter(x => x !== id); booksChanged = true; }
+      }
+      if (booksChanged) await persistBooks('journal: delete entry books').catch(() => {}); // اليومية حُذفت أصلاً — فشل الكتب بسيط وغير مؤذٍ
       await persistIndex('journal: delete entry');
       renderAll();
       if (failed.length) alert(`حُذفت اليومية، لكن تعذّر حذف ${failed.length} ملف من الريبو (حاول حذفها يدوياً):\n` + failed.join('\n'));
@@ -1532,6 +1915,237 @@ async function loadAllEntry(id) {
   for (const card of cards) await openCard(card);
 }
 
+// ---------- التبويبات: اليوميات | الصور | الفيديو | الصوت | الإعدادات ----------
+const MEDIA_TABS = { images: 'image', videos: 'video', audio: 'audio' };
+
+// عنصر معرض: مصغّر — أو الملف الكامل إن كان محمّلاً سابقاً (بلا طلب جديد)
+function galleryItem(o) {
+  const key = o.t === 'zip' ? o.bp + '#' + o.inner : o.path;
+  const cached = getBlob(key);
+  if (cached) return paintFullHTML(o.kind, o.name, cached, o.note);
+  return thumbCardHTML(o);
+}
+
+// معرض تبويب وسائط واحد: يجمع ملفات كل يومياتك من عدّادات الفهرس (بلا طلب)،
+// ثم يجلب سجلات اليوميات الناقصة (المصغّرات داخلها) مرة واحدة في الجلسة.
+async function renderMediaTab(name) {
+  const kind = MEDIA_TABS[name];
+  const panel = $('panel-' + name);
+  if (!kind || !panel) return;
+  const label = kind === 'image' ? 'الصور' : kind === 'video' ? 'الفيديوهات' : 'الملفات الصوتية';
+  if (!MEM.entries.length) { panel.innerHTML = '<p class="muted">لا توجد يوميات بعد — أضف أول يومية من تبويب 📓 اليوميات.</p>'; return; }
+  const withMedia = MEM.entries.filter(e => {
+    const c = e.attachments !== undefined ? computeCounts(e) : (e.counts || {});
+    return (c[kind] || 0) > 0 || (e.bundle && e.hasBundle);
+  });
+  if (!withMedia.length) { panel.innerHTML = `<p class="muted">لا توجد ${label} في يومياتك بعد.</p>`; return; }
+  if (!navigator.onLine) { panel.innerHTML = '<p class="muted">📴 عرض الملفات يحتاج اتصالاً بالإنترنت — النصوص والوسوم تعمل دونه في تبويب 📓 اليوميات.</p>'; return; }
+
+  // جلب سجلات اليوميات الناقصة — بتتابع وبتقدم مرئي (بوابة ghGate تحمي GitHub)
+  const todo = withMedia.filter(e => e.attachments === undefined);
+  let failed = 0;
+  if (todo.length) {
+    panel.innerHTML = `<p class="muted">⏳ جارٍ تحميل مصغّرات ${todo.length} يومية... (مرة واحدة في هذه الجلسة)</p>`;
+    let done = 0;
+    for (const e of todo) {
+      try { await ensureFull(e); } catch { failed++; }
+      done++;
+      const p = panel.querySelector('p');
+      if (p) p.textContent = `⏳ جارٍ تحميل مصغّرات ${todo.length} يومية... ${done}/${todo.length}`;
+    }
+    if (failed === todo.length) { panel.innerHTML = '<p class="muted">⚠️ تعذّر تحميل المرفقات (انقطاع أو حد معدّل مؤقتاً) — اضغط التبويب مجدداً لإعادة المحاولة.</p>'; return; }
+  }
+
+  // التجميع حسب اليومية — الأحدث أولاً
+  const groups = [...withMedia].sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  let html = '', total = 0;
+  for (const e of groups) {
+    const items = [];
+    if (e.bundle?.files?.length) for (const f of e.bundle.files) if (f.kind === kind) items.push(galleryItem({ t: 'zip', eid: e.id, kind: f.kind, name: f.name, mime: f.mime, size: f.size, dur: f.dur, thumb: f.thumb, bp: e.bundle.path, inner: f.zip, note: f.note }));
+    if (e.attachments?.length) for (const a of e.attachments) if (a.kind === kind) items.push(galleryItem({ t: 'file', eid: e.id, kind: a.kind, name: a.name, mime: a.mime, size: a.size, dur: a.dur, thumb: a.thumb, path: a.path, note: a.note, parts: a.parts }));
+    if (!items.length) continue;
+    total += items.length;
+    html += `<div class="media-group">
+      <button class="mg-head" data-jump="${esc(e.id)}"><span>📅 ${esc(e.date)} • ${esc(e.title)}</span><span class="muted">${items.length} ملف — فتح اليومية ↩</span></button>
+      <div class="atts">${items.join('')}</div>
+    </div>`;
+  }
+  panel.innerHTML = html
+    ? `<p class="muted">${total} ملف — اضغط أي مصغّر لتحميله كاملاً، أو رأس المجموعة لفتح يوميته</p>` + html
+    : `<p class="muted">لا توجد ${label} — اضغط التبويب مجدداً لإعادة المحاولة.</p>`;
+  panel.querySelectorAll('.thumb-card').forEach(card => card.onclick = () => openCard(card));
+  panel.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => jumpToEntry(b.dataset.jump));
+}
+
+// فتح يومية من المعرض: الانتقال لتبويب اليوميات + توسيعها + التمرير إليها
+function jumpToEntry(id) {
+  MEM.open.add(id);
+  switchTab('journal');
+  renderEntries();
+  const head = document.querySelector(`#entries [data-toggle="${CSS.escape(id)}"]`);
+  if (head) head.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const e = MEM.entries.find(x => x.id === id);
+  if (e && e.attachments === undefined) ensureFull(e).then(() => renderEntries()).catch(() => {});
+}
+
+// تبديل التبويب — المعرض يُعاد بناؤه عند كل فتح (ومحمّل سابقاً في الجلسة → فوري بلا طلب)
+function switchTab(name) {
+  if (name !== 'journal' && name !== 'settings' && name !== 'books' && !MEDIA_TABS[name]) name = 'journal';
+  MEM.tab = name;
+  document.querySelectorAll('#tabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  ['journal', 'images', 'videos', 'audio', 'books', 'settings'].forEach(n => {
+    const el = $('panel-' + n);
+    if (el) el.classList.toggle('hidden', n !== name);
+  });
+  if (name === 'journal') renderAll(); // يجدد فلتر الكتب ورقائقها بعد أي تغيير في تبويب الكتب
+  else if (name === 'settings') renderSettings();
+  else if (name === 'books') renderBooks();
+  else if (MEDIA_TABS[name]) renderMediaTab(name);
+}
+document.querySelectorAll('#tabs .tab').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+
+// محتوى تبويب الإعدادات — يُحسب عند كل فتح (بلا أي طلب للريبو)
+function renderSettings() {
+  const c = ctx();
+  let idxBytes = 0, totalBytes = 0, nkeys = 0;
+  try {
+    for (let i = 0; i < LS.length; i++) {
+      const k = LS.key(i) || '';
+      const v = LS.getItem(k) || '';
+      totalBytes += (k.length + v.length) * 2; // localStorage يُخزّن UTF-16: بايتان لكل حرف
+      nkeys++;
+      if (k === 'gj_index_cache') idxBytes = v.length * 2;
+    }
+  } catch {}
+  $('store-info').textContent =
+    `كاش اليوميات المحلي: ${idxBytes ? fmtSize(idxBytes) + ' (مشفّر — لعرض دون إنترنت)' : 'لا يوجد'} • ` +
+    `إجمالي ما يحفظه الموقع على هذا الجهاز: ${fmtSize(totalBytes)} من حدّ ~5MB (${nkeys} مفتاح)`;
+  const sums = { image: 0, video: 0, audio: 0 };
+  for (const e of MEM.entries) {
+    const cc = e.attachments !== undefined ? computeCounts(e) : (e.counts || {});
+    for (const k in sums) sums[k] += cc[k] || 0;
+  }
+  $('about-info').textContent =
+    `${MEM.entries.length} يومية • 📚 ${MEM.books.length} كتب • 🖼️ ${sums.image} صورة • 🎬 ${sums.video} فيديو • 🔊 ${sums.audio} صوت — ` +
+    `${$('conn-text').textContent} • ${c.owner}/${c.repo} (${c.branch})`;
+}
+
+// ---------- تبويب الكتب: إنشاء/تعديل/حذف + فتح مفلتر في اليوميات ----------
+function renderBooks() {
+  const panel = $('panel-books');
+  if (!panel) return;
+  const ed = MEM.bookEdit; // null | 'new' | bookId
+  const editing = ed && ed !== 'new' ? MEM.books.find(b => b.id === ed) : null;
+  if (ed && ed !== 'new' && !editing) MEM.bookEdit = null; // حُذف وهو مفتوح
+  let html = `<section class="card">
+    <h2>📚 الكتب</h2>
+    <p class="muted">كل كتاب يجمع يومياته بقواعد <b>بمنطق أو</b>: وسم تلقائي + نطاق تواريخ + تعيين يدوي — تنضم اليومية إن طابقت أي قاعدة، وقد تكون يومية في عدة كتب. حذف الكتاب لا يحذف يومياته.</p>`;
+  html += MEM.bookEdit ? bookFormHTML(MEM.bookEdit === 'new' ? null : editing)
+    : '<div class="row"><button id="bk-new" class="primary">＋ كتاب جديد</button></div>';
+  html += '</section>';
+  html += MEM.books.length ? MEM.books.map(b => bookCardHTML(b)).join('')
+    : '<section class="card"><p class="muted">لا كتب بعد — أنشئ أول كتاب بالأعلى لتجمع يومياتك بدل تكرار الوسم.</p></section>';
+  panel.innerHTML = html;
+
+  const nb = $('bk-new');
+  if (nb) nb.onclick = () => { MEM.bookEdit = 'new'; renderBooks(); };
+  panel.querySelectorAll('[data-bedit]').forEach(b => b.onclick = () => { MEM.bookEdit = b.dataset.bedit; renderBooks(); });
+  panel.querySelectorAll('[data-bopen]').forEach(b => b.onclick = () => { MEM.filterBook = b.dataset.bopen; switchTab('journal'); });
+  panel.querySelectorAll('[data-bdel]').forEach(b => b.onclick = async () => {
+    const bk = MEM.books.find(x => x.id === b.dataset.bdel);
+    if (!bk) return;
+    if (!confirm(`حذف الكتاب «${bk.name}»؟ يومياته تبقى كما هي (لم تُحذف).`)) return;
+    MEM.books = MEM.books.filter(x => x.id !== bk.id);
+    if (MEM.filterBook === bk.id) MEM.filterBook = '';
+    if (MEM.bookEdit === bk.id) MEM.bookEdit = null;
+    try { await persistBooks('journal: delete book'); }
+    catch (err) { alert('حُذف محلياً — تعذّر حذفه من الريبو: ' + err.message); }
+    renderBooks();
+  });
+  const sb = $('bk-save');
+  if (sb) sb.onclick = async () => {
+    const name = ($('bk-name').value || '').trim();
+    if (!name) return alert('اسم الكتاب مطلوب');
+    const data = {
+      name,
+      desc: ($('bk-desc').value || '').trim(),
+      tag: ($('bk-tag').value || '').trim().replace(/^#/, ''),
+      from: $('bk-from').value || '',
+      to: $('bk-to').value || '',
+    };
+    if (data.from && data.to && data.from > data.to) return alert('تاريخ البداية بعد النهاية — صحّحه');
+    sb.disabled = true;
+    const old = sb.textContent;
+    sb.textContent = '⏳ جارٍ الحفظ...';
+    // لقطة للتراجع إن فشل الحفظ (يبقى النموذج مفتوحاً بقيمها للمحاولة مجدداً)
+    const isNew = MEM.bookEdit === 'new';
+    const target = isNew ? null : MEM.books.find(x => x.id === MEM.bookEdit);
+    const snap = target ? { ...target } : null;
+    let addedId = null;
+    try {
+      if (isNew) {
+        const nbk = { id: 'b' + Date.now(), createdAt: new Date().toISOString(), manual: [], ...data };
+        MEM.books.push(nbk);
+        addedId = nbk.id;
+      } else {
+        if (!target) throw new Error('الكتاب غير موجود');
+        Object.assign(target, data);
+      }
+      await persistBooks('journal: save book');
+      MEM.bookEdit = null;
+      renderBooks();
+    } catch (err) {
+      if (addedId) MEM.books = MEM.books.filter(x => x.id !== addedId);
+      if (snap && target) Object.assign(target, snap);
+      alert('تعذّر الحفظ في الريبو: ' + err.message);
+      sb.disabled = false;
+      sb.textContent = old;
+    }
+  };
+  const cb = $('bk-cancel');
+  if (cb) cb.onclick = () => { MEM.bookEdit = null; renderBooks(); };
+}
+
+function bookFormHTML(b) {
+  const tags = [...new Set(MEM.entries.flatMap(e => entryTags(e)))].sort();
+  return `<div class="pend-row">
+    <div class="pend-top"><strong>${b ? '✏️ تعديل: ' + esc(b.name) : '＋ كتاب جديد'}</strong></div>
+    <label>الاسم (مطلوب)<input id="bk-name" value="${esc(b?.name || '')}" placeholder="مثال: رحلة اليابان" /></label>
+    <label>الوصف (اختياري)<textarea id="bk-desc" rows="2" placeholder="ملاحظة قصيرة عن الكتاب...">${esc(b?.desc || '')}</textarea></label>
+    <label>🏷️ وسم تلقائي (اختياري) — كل يومية تحمله تنضم للكتاب تلقائياً
+      <input id="bk-tag" list="bk-taglist" value="${esc(b?.tag || '')}" placeholder="مثال: سفر" />
+      <datalist id="bk-taglist">${tags.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+    </label>
+    <div class="grid2">
+      <label>🗓️ من تاريخ (اختياري)<input type="date" id="bk-from" value="${esc(b?.from || '')}" /></label>
+      <label>🗓️ إلى تاريخ (اختياري)<input type="date" id="bk-to" value="${esc(b?.to || '')}" /></label>
+    </div>
+    <p class="muted">القواعد تعمل بمنطق <b>أو</b>: تنضم اليومية إن طابقت الوسم أو وقعت في النطاق أو عيّنتها يدوياً من تعديل اليومية.</p>
+    <div class="row"><button id="bk-save" class="primary">💾 حفظ</button><button id="bk-cancel">إلغاء</button></div>
+  </div>`;
+}
+
+function bookCardHTML(b) {
+  const st = bookStats(b);
+  const rules = [];
+  if (b.tag) rules.push(`🏷️ #${esc(b.tag)}`);
+  if (b.from || b.to) rules.push(`🗓️ ${esc(b.from || '...')} ← ${esc(b.to || '...')}`);
+  if ((b.manual || []).length) rules.push(`✋ يدوي: ${b.manual.length}`);
+  return `<div class="media-group">
+    <div class="mg-head" style="cursor:default"><span>📚 ${esc(b.name)}</span><span class="muted">${st.n} يومية</span></div>
+    ${b.desc ? `<p class="muted">${esc(b.desc)}</p>` : ''}
+    <div class="chips">
+      ${st.from ? `<span class="chip">📅 ${st.from} ← ${st.to}</span>` : '<span class="chip">لا يوميات بعد</span>'}
+      ${rules.map(r => `<span class="chip">${r}</span>`).join('')}
+    </div>
+    <div class="row">
+      <button data-bopen="${b.id}">📖 فتح في اليوميات</button>
+      <button data-bedit="${b.id}">✏️ تعديل</button>
+      <button data-bdel="${b.id}" class="danger-outline">🗑 حذف الكتاب</button>
+    </div>
+  </div>`;
+}
+
 // ---------- تسجيل الصوت ----------
 let MR = null, chunks = [], recTimer = null, recSec = 0;
 $('btn-record').onclick = async () => {
@@ -1570,11 +2184,16 @@ function isAuthError(e) {
   return /401|403|404|مرفوض|صلاحية|غير موجود/.test(String((e && e.message) || e || ''));
 }
 function clearCreds() { [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k)); MEM.key = null; }
-function enterOffline() {
+// دون إنترنت: تُعرض آخر نسخة محفوظة محلياً (الفهرس نفسه مشفّر — فكّه بكلمة السر المحفوظة نفسها)
+async function enterOffline() {
   showApp();
-  MEM.entries = []; MEM.sha = null; MEM.loaded = false;
+  MEM.sha = null; MEM.loaded = false;
   const c = ctx();
-  $('sess-info').textContent = `📴 دون إنترنت — ${c.owner}/${c.repo} — يمكنك الإضافة وستُحفظ في قائمة الانتظار`;
+  const cached = await loadCachedIndex();
+  await loadCachedBooks().catch(() => {}); // كتب آخر نسخة — ليعمل الفلتر والتبويب دون إنترنت
+  $('sess-info').textContent = cached
+    ? `📴 دون إنترنت — ${c.owner}/${c.repo} — تُعرض آخر نسخة محفوظة على هذا الجهاز، والإضافة تدخل قائمة الانتظار`
+    : `📴 دون إنترنت — ${c.owner}/${c.repo} — يمكنك الإضافة وستُحفظ في قائمة الانتظار`;
   renderAll();
   renderOutbox();
 }
@@ -1584,7 +2203,7 @@ function enterOffline() {
   ['gj_lock_hash', 'gj_device_id', 'gj_bind', 'gj_settings', 'gj_token_local', 'gj_token'].forEach(k => LS.removeItem(k));
   const c = ctx();
   if (c.token && c.owner && c.repo && c.pwd) {
-    if (!navigator.onLine) { enterOffline(); return; }
+    if (!navigator.onLine) { await enterOffline(); return; }
     try {
       await validateWritePat(c.owner, c.repo, c.token);
       await getKey();
@@ -1593,7 +2212,7 @@ function enterOffline() {
       syncOutbox(true);
       return;
     } catch (e) {
-      if (!navigator.onLine || !isAuthError(e)) { enterOffline(); return; }
+      if (!navigator.onLine || !isAuthError(e)) { await enterOffline(); return; }
       clearCreds();
     }
   }

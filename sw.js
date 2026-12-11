@@ -1,6 +1,6 @@
 /* GHjournal service worker — app shell يعمل دون إنترنت.
    القاعدة: GitHub API والوسائط لا تُخزّن أبداً (خصوصية + حداثة). فقط ملفات التطبيق الثابتة. */
-const V = 'ghjournal-v1';
+const V = 'ghjournal-v3';
 const CORE = [
   './', './index.html',
   './css/style.css', './js/app.js',

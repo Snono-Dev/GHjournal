@@ -70,6 +70,7 @@ button.danger-outline{border-color:var(--danger);color:var(--danger);background:
 .chips{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
 .chip{background:var(--bg);border:1px solid var(--border);border-radius:20px;padding:4px 10px;font-size:12px;cursor:pointer}
 .chip.sel{background:var(--primary);color:var(--primary-ink);border-color:var(--primary)}
+#btn-tags.on{background:var(--primary);color:var(--primary-ink);border-color:var(--primary)}
 .footer{text-align:center;padding:18px;font-size:13px}
 #conn-dot{color:#c00}
 #conn-dot.ok{color:#1a9e34}
@@ -79,3 +80,22 @@ button.danger-outline{border-color:var(--danger);color:var(--danger);background:
 .att-kind{font-size:16px;vertical-align:middle}
 .att-del{opacity:.5}
 .att-del .chip{text-decoration:line-through}
+
+/* شريط تبويبات التنقل (يوميات / وسائط / كتب / إعدادات) */
+.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.tab{flex:1 1 calc(16.6% - 5px);min-width:0;text-align:center;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:10px 4px;cursor:pointer;font-size:14px;color:var(--ink);font-family:inherit;line-height:1.3}
+.tab.on{background:var(--primary);color:var(--primary-ink);border-color:var(--primary);font-weight:700}
+@media(max-width:600px){
+  .tabs{flex-wrap:nowrap;overflow-x:auto;padding-bottom:2px}
+  .tab{flex:0 0 auto;min-width:82px;font-size:13px;padding:9px 8px}
+}
+
+/* معرض الوسائط (تبويبات الصور/الفيديو/الصوت) */
+.media-group{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;margin-bottom:12px}
+.mg-head{display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;background:transparent;border:none;border-bottom:1px dashed var(--border);border-radius:0;padding:0 0 8px;margin-bottom:10px;cursor:pointer;text-align:right;font-weight:700;font-size:14px;color:var(--ink);font-family:inherit}
+.media-group .atts{display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:8px}
+.media-group img,.media-group video,.media-group audio{width:100%;border-radius:10px;border:1px solid var(--border)}
+
+/* تبويب الإعدادات */
+#panel-settings h3{margin:18px 0 6px;font-size:15px}
+#panel-settings h3:first-of-type{margin-top:6px}
