@@ -8,7 +8,7 @@ const SS = localStorage;
 // كل بيانات الدخول محفوظة محلياً بشكل دائم (لا تُمسح بإغلاق المتصفح، فقط بزر خروج). لا شيء آخر يُخزن.
 const S = { owner: 'gj_s_owner', repo: 'gj_s_repo', branch: 'gj_s_branch', token: 'gj_s_token', pwd: 'gj_s_pwd' };
 
-let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null };
+let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
 
 // الرفع لا يستمر بعد إغلاق المتصفح (لا شيء يعمل بعد موت الصفحة) — لذا:
 // 1) نحذّر من إغلاق/تحديث التبويب أثناء الرفع. 2) إعادة الحفظ تُكمل من حيث توقفت (تتخطى المرفوع).
@@ -234,13 +234,12 @@ $('btn-login').onclick = async () => {
   finally { $('btn-login').disabled = false; }
 };
 
-async function logout() {
+function logout() {
   try { MEM.blobs.forEach(u => { try { URL.revokeObjectURL(u); } catch {} }); } catch {}
   [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k));
   try { LS.removeItem('gj_index_cache'); } catch {} // آخر نسخة محفوظة محلياً تُمسح مع الخروج
   try { LS.removeItem('gj_books_cache'); } catch {}
-  await fullCacheClear().catch(() => {}); // سجلات اليوميات المحلية (المصغّرات) تُمسح أيضاً — تبقى بعد إغلاق المتصفح لا بعد الخروج
-  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null };
+  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
   location.reload();
 }
 $('btn-logout').onclick = logout;
@@ -675,7 +674,7 @@ async function persistIndex(msg) {
   try {
     const j = await put();
     MEM.sha = j.content.sha;
-    cacheIndex(wrapper); // الكاش يتبع آخر حفظ فعلي
+    await cacheIndex(); // الكاش يتبع آخر حفظ فعلي
   } catch (err) {
     if (!/GitHub (409|422)/.test(err.message || '')) throw err;
     // تعارض sha (جهاز آخر سبقك) — حدّث الـ sha وأعد المحاولة مرة واحدة
@@ -683,24 +682,13 @@ async function persistIndex(msg) {
     catch (e2) { if (!String(e2.message).includes('404')) throw err; }
     const j = await put();
     MEM.sha = j.content.sha;
-    cacheIndex(wrapper);
+    await cacheIndex();
   }
 }
 
 // جلب السجل الكامل ليومية (مرفقاتها) عند فتحها فقط — الفهرس لا يحملها
-// أولوية العرض: كاش محلي مطابق لآخر تحديث (إن كان «سجلات ومصغّرات الوسائط» مفعّلاً) → بلا شبكة إطلاقاً؛
-// وإلا الشبكة ثم التخزين مرة واحدة. ودون إنترنت تُستخدم النسخة المحفوظة وإن كانت أقدم.
 async function ensureFull(e) {
   if (!e || e.attachments !== undefined) return e;
-  if (stOn('gj_st_media')) {
-    const upd = e.updatedAt || e.createdAt || '';
-    const hit = await fullCacheGet(e.id);
-    if (hit && (hit.upd === upd || !navigator.onLine)) {
-      e.attachments = hit.attachments;
-      e.bundle = hit.bundle || undefined;
-      return e;
-    }
-  }
   const c = ctx();
   const cs = e.counts || {};
   if (!(cs.image || cs.video || cs.audio) && !e.hasBundle && !e.bundle) { e.attachments = []; return e; } // بلا مرفقات → بلا طلب
@@ -715,86 +703,43 @@ async function ensureFull(e) {
   const parsed = await decJSON(new TextDecoder().decode(b64d(j.content)));
   e.attachments = (parsed && parsed.attachments) || [];
   e.bundle = (parsed && parsed.bundle) || undefined;
-  fullCachePut(e); // غير منتظَر — لا يبطئ العرض
   return e;
 }
 
-// كاش محلي للفهرس — الحاوية نفسها كما هي (مشفّرة) لا نص صريح، ومشتقة بكلمة السر نفسها.
-// الغرض: أن تظهر القائمة والوسوم والتقويم والبحث دون إنترنت (آخر نسخة محفوظة على هذا الجهاز).
-// لا نخزّن شيئاً في اللحظة غير الضروري: الفهرس فقط — والملفات تبقى كما كانت (API أو لا شيء).
+// كاش محلي للفهرس — مصغّر بقرار الخصوصية: لا يُحفظ إلا الوسوم (بعدّادها) وعناوين آخر 5 يوميات
+// (عنوان + تاريخ). لا نصوص ولا يوميات أقدم ولا مزاج ولا مرفقات. مشفّر بكلمة السر نفسها.
 function cacheRepoKey() { const c = ctx(); return `${c.owner}/${c.repo}`; }
 // مفاتيح «تخزين دون إنترنت» في الإعدادات — كل عنصر على حدة، والافتراضي مفعّل ('0' = مُعطَّل)
 function stOn(k) { try { return LS.getItem(k) !== '0'; } catch { return true; } }
-function cacheIndex(wrapperStr) {
-  if (!stOn('gj_st_index')) return; // مُعطَّل من الإعدادات — لا كتابة ولا كاش
-  try { LS.setItem('gj_index_cache', JSON.stringify({ repo: cacheRepoKey(), s: wrapperStr })); }
-  catch { try { LS.removeItem('gj_index_cache'); } catch {} } // تجاوز حصة localStorage → نفضّل بلا كاش
+function cacheIndex() {
+  if (!stOn('gj_st_index')) return Promise.resolve(); // مُعطَّل من الإعدادات — لا كتابة ولا كاش
+  const tags = {};
+  for (const e of MEM.entries) for (const t of entryTags(e)) tags[t] = (tags[t] || 0) + 1;
+  const recent = [...MEM.entries]
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')))
+    .slice(0, 5)
+    .map(e => ({ id: e.id, date: e.date || '', title: e.title || '' }));
+  return encJSON({ tags, recent }).then(wrapper => {
+    try { LS.setItem('gj_index_cache', JSON.stringify({ repo: cacheRepoKey(), s: wrapper })); }
+    catch { try { LS.removeItem('gj_index_cache'); } catch {} } // تجاوز حصة localStorage → نفضّل بلا كاش
+  }).catch(() => {});
 }
 async function loadCachedIndex() {
   let o;
   try { o = JSON.parse(LS.getItem('gj_index_cache') || 'null'); } catch { return false; }
   if (!o || !o.s || o.repo !== cacheRepoKey()) return false; // دفعة ريبو مختلف → لا نعرض محتوى الغير
   try {
-    const arr = await decJSON(o.s);
-    if (!Array.isArray(arr) || !arr.length) return false;
-    MEM.entries = arr.map(x => ({ ...x, attachments: undefined, bundle: undefined }));
+    const d = await decJSON(o.s);
+    if (Array.isArray(d)) { try { LS.removeItem('gj_index_cache'); } catch {} return false; } // تنسيق قديم (نصوص كاملة) → يُمسح فوراً
+    if (!d || !Array.isArray(d.recent)) return false;
+    MEM.cachedTags = (d.tags && typeof d.tags === 'object') ? d.tags : {};
+    MEM.entries = d.recent.map(x => ({
+      id: x.id, date: x.date || '', title: x.title || '', text: '', mood: '',
+      counts: { image: 0, video: 0, audio: 0 }, hasBundle: false,
+      attachments: [], stub: true,
+    }));
     return true;
   } catch { return false; } // ملح مختلف أو ملف تالف → لا نعرض بيانات خاطئة
-}
-
-// ---------- كاش سجلات اليوميات الكاملة (IndexedDB، مشفّر) — مصغّرات بلا إعادة تحميل ----------
-// الغرض: بعد أول عرض لليومية تُخزَّن مرفقاتها (بمصغّراتها) مرة واحدة — فلا تُعاد مع كل تحديث،
-// وتعمل في المعرض دون إنترنت. المطابقة بـ updatedAt من الفهرس: إن تغيّت اليومية في الريبو → جلب جديد.
-async function fullCacheGet(id) {
-  try {
-    const db = await idb();
-    const rec = await new Promise((res, rej) => {
-      const tx = db.transaction('fulls', 'readonly');
-      const rq = tx.objectStore('fulls').get(id);
-      rq.onsuccess = () => res(rq.result || null);
-      rq.onerror = () => rej(rq.error);
-      tx.oncomplete = () => db.close();
-    });
-    if (!rec || rec.repo !== cacheRepoKey()) return null; // ريبو مختلف → لا نعرض بيانات الغير
-    const o = await decJSON(rec.s);
-    if (!o) return null;
-    return { upd: rec.upd || '', attachments: o.attachments || [], bundle: o.bundle || undefined };
-  } catch { return null; }
-}
-async function fullCachePut(e) {
-  if (!stOn('gj_st_media') || !e || e.attachments === undefined) return; // مُعطَّل → لا كتابة
-  try {
-    const wrapper = await encJSON({ attachments: e.attachments, bundle: e.bundle || null });
-    const db = await idb();
-    await new Promise((res, rej) => {
-      const tx = db.transaction('fulls', 'readwrite');
-      tx.objectStore('fulls').put({ id: e.id, repo: cacheRepoKey(), upd: e.updatedAt || e.createdAt || '', s: wrapper });
-      tx.oncomplete = () => { db.close(); res(); };
-      tx.onerror = () => { db.close(); rej(tx.error); };
-    });
-  } catch { /* الكاش تحسين لا شرط — فشله لا يمنع العرض */ }
-}
-async function fullCacheDel(id) {
-  try {
-    const db = await idb();
-    await new Promise((res, rej) => {
-      const tx = db.transaction('fulls', 'readwrite');
-      tx.objectStore('fulls').delete(id);
-      tx.oncomplete = () => { db.close(); res(); };
-      tx.onerror = () => { db.close(); rej(tx.error); };
-    });
-  } catch {}
-}
-async function fullCacheClear() {
-  try {
-    const db = await idb();
-    await new Promise((res, rej) => {
-      const tx = db.transaction('fulls', 'readwrite');
-      tx.objectStore('fulls').clear();
-      tx.oncomplete = () => { db.close(); res(); };
-      tx.onerror = () => { db.close(); rej(tx.error); };
-    });
-  } catch {}
 }
 
 // ---------- الكتب: حاويات تجمع يومياتها بقواعد (data/books.json — مشفّر) ----------
@@ -887,13 +832,15 @@ async function loadEntries() {
     MEM.sha = j.sha;
     const raw = new TextDecoder().decode(b64d(j.content));
     const arr = await decJSON(raw);
-    cacheIndex(raw); // آخر نسخة سليمة → لتعمل بدون إنترنت
     MEM.entries = (Array.isArray(arr) ? arr : []).map(x => ({ ...x, attachments: undefined, bundle: undefined }));
+    MEM.cachedTags = null; // بيانات كاملة في الذاكرة — الوسوم تُشتق منها مباشرة بلا كاش
+    await cacheIndex(); // كاش مصغّر (وسوم + عناوينآخر 5) → لتعمل بدون إنترنت بلا نصوص
     setConn(true);
   } catch (e) {
     if (String(e.message).includes('404')) {
       // لا فهرس بعد — جرّب الملف القديم الموحّد ورحّله (مرة واحدة وبانتظار اكتمالها)
       const ok = await migrateLegacy();
+      if (ok) await cacheIndex(); // بعد الترحيل: الكاش المصغّر ليعمل دون إنترنت
       if (!ok) { MEM.entries = []; MEM.sha = null; setConn(true); }
     } else { setConn(false); throw e; }
   }
@@ -1140,7 +1087,6 @@ $('btn-save-entry').onclick = async () => {
     await putEntryFile(entryObj.id, entryObj, `journal: new entry ${date}`, true); // ملف اليومية أولاً
     MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts }); // والكامل في الذاكرة — يُعرض فوراً
     await persistIndex(`journal: new entry ${date}`);
-    fullCachePut(entryObj); // مصغّرات هذا الحفظ تُخزَّن فوراً — لا جلب لاحقاً مع كل تحديث
     // تعيين الكتب اليدوية (إن اختيرت) — بعد نجاح اليومية، وفشلها لا يبطل الحفظ
     let bookNote = '';
     if (MEM.formBooks && MEM.formBooks.size) {
@@ -1165,11 +1111,11 @@ $('btn-save-entry').onclick = async () => {
 // تنبيه صدق: البنود غير المشفرة (enc:false) تبقى خاماً على هذا الجهاز حتى تُرفع — جهازك الخاص فقط.
 function idb() {
   return new Promise((res, rej) => {
-    const r = indexedDB.open('ghjournal', 2); // v2: + مخزن 'fulls' (سجلات اليوميات للمصغّرات)
+    const r = indexedDB.open('ghjournal', 3); // v3: حُذف مخزن 'fulls' (لم يُعد يُخزَّن أي شيء من الوسائط محلياً)
     r.onupgradeneeded = () => {
       const db = r.result;
       if (!db.objectStoreNames.contains('outbox')) db.createObjectStore('outbox', { keyPath: 'id' });
-      if (!db.objectStoreNames.contains('fulls')) db.createObjectStore('fulls', { keyPath: 'id' });
+      if (db.objectStoreNames.contains('fulls')) db.deleteObjectStore('fulls'); // تنظيف نهائي للمخزّن القديم
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => rej(r.error);
@@ -1419,7 +1365,6 @@ async function syncOutbox(auto, onlyId) {
       await putEntryFile(entryObj.id, entryObj, `journal: sync offline ${it.date}`, true);
       MEM.entries.unshift({ ...toIndexEntry(entryObj), attachments: atts });
       await persistIndex(`journal: sync offline ${it.date}`);
-      fullCachePut(entryObj); // المصغّرات تُخزَّن فوراً (كانت المعالجة جاهزة أصلاً)
       // الكتب التي اختيرت أثناء الحفظ المحلي — تُطبَّق الآن بمعرّف اليومية الحقيقي
       if (it.books && it.books.length) {
         for (const bid of it.books) {
@@ -1496,16 +1441,14 @@ $('btn-tags').onclick = () => {
 // ---------- معالجات تبويب الإعدادات ----------
 $('btn-theme2').onclick = () => $('btn-theme').click(); // نفس مفتاح الثيم في الشريط العلوي
 $('btn-clear-cache').onclick = () => {
-  if (!confirm('مسح كل الكاش المحلي (الفهرس والكتب وسجلات الوسائط)؟ لن تُعرض بياناتك دون إنترنت حتى أول تحديث ناجح. بيانات الريبو لا تُمس.')) return;
+  if (!confirm('مسح كل الكاش المحلي (الفهرس المصغّر والكتب)؟ لن تُعرض بياناتك دون إنترنت حتى أول تحديث ناجح. بيانات الريبو لا تُمس.')) return;
   try { LS.removeItem('gj_index_cache'); } catch {}
   try { LS.removeItem('gj_books_cache'); } catch {}
-  fullCacheClear();
   renderSettings();
 };
 // مفاتيح فردية لكل تخزين دون إنترنت — الإيقاف يوقف الكتابة ويُمسح المحفوظ فوراً من هذا الجهاز
 [['st-index', 'gj_st_index', async () => { try { LS.removeItem('gj_index_cache'); } catch {} }],
- ['st-books', 'gj_st_books', async () => { try { LS.removeItem('gj_books_cache'); } catch {} }],
- ['st-media', 'gj_st_media', () => fullCacheClear()]].forEach(([id, key, clear]) => {
+ ['st-books', 'gj_st_books', async () => { try { LS.removeItem('gj_books_cache'); } catch {} }]].forEach(([id, key, clear]) => {
   const el = $(id);
   if (el) el.onchange = async () => {
     if (el.checked) { try { LS.removeItem(key); } catch {} } // تشغيل → يعود الافتراضي (كتابة عند أول فرصة)
@@ -1635,6 +1578,8 @@ function entryHTML(e) {
     <span class="meta">📅 ${esc(e.date)}${e.mood ? ' ' + esc(e.mood) : ''}${counts ? ' • ' + counts : ''}</span>
   </div>`;
   if (!isOpen) return head;
+  // نسخة مختصرة محلياً (عنوان + تاريخ فقط بقرار الخصوصية) — بلا نص ولا أزرار تغيّر تُفقد شيئاً
+  if (e.stub) return head + `<div class="entry-body"><p class="muted">📄 نسخة مختصرة محفوظة محلياً — العنوان والتاريخ فقط. النص والمرفقات تحتاج اتصالاً (زر ↻ تحديث).</p></div>`;
   // مرفقات اليومية لم تُحمَّل بعد (التفصيل يأتي من ملفها المستقل عند الفتح) — مؤشر ثم محتوى
   if (e.attachments === undefined) return head + `<div class="entry-body"><p class="muted">⏳ جارٍ تحميل المرفقات...</p></div>`;
   if (MEM.editing === e.id) return head + entryEditHTML(e);
@@ -1777,6 +1722,7 @@ function renderEntries() {
   {
     const counts = {};
     for (const e of MEM.entries) for (const t of entryTags(e)) counts[t] = (counts[t] || 0) + 1;
+    if (MEM.cachedTags) for (const t in MEM.cachedTags) if (!(t in counts)) counts[t] = MEM.cachedTags[t]; // الكاش المصغّر يضيف وسوم كل يومياتك (دون إنترنت)
     const bar = $('tag-bar');
     const hidden = LS.getItem('gj_tags_hidden') === '1';
     const tbtn = $('btn-tags');
@@ -1885,7 +1831,6 @@ function renderEntries() {
       MEM.editDel = new Set();
       MEM.editNew = [];
       await persistIndex('journal: edit entry');
-      fullCachePut(it); // المرفقات تغيّرت → نسخة الكاش الجديدة بديلة القديمة
       // تطبيق فرق الكتب اليدوية (عضوية الوسم/النطاق تلقائية ولا تحتاج تخزيناً)
       const manualWant = MEM.editBooks || new Set();
       let booksChanged = false;
@@ -1931,7 +1876,6 @@ function renderEntries() {
       try { await delPath(`data/entries/${id}.json`, c.branch); }
       catch (e) { if (!/404/.test(e.message || '')) failed.push(`data/entries/${id}.json`); }
       MEM.entries = MEM.entries.filter(x => x.id !== id);
-      fullCacheDel(id); // لا يبقى كاش محلي ليومية محذوفة
       // إزالة اليومية من الكتب اليدوية (عضويتها التلقائية تزول تلقائياً مع اختفائها)
       let booksChanged = false;
       for (const bk of MEM.books) {
@@ -2052,11 +1996,15 @@ async function renderMediaTab(name) {
     return (c[kind] || 0) > 0 || (e.bundle && e.hasBundle);
   });
   if (!withMedia.length) { panel.innerHTML = `<p class="muted">لا توجد ${label} في يومياتك بعد.</p>`; return; }
-  // جلب سجلات اليوميات الناقصة — من الكاش المحلي أولاً (إن كانت محفوظة) ثم الشبكة، بتتابع وبتقدم مرئي
+  // جلب سجلات اليوميات الناقصة — بتتابع وبتقدم مرئي (بوابة ghGate تحمي GitHub) — بلا كاش محلي للمصغّرات
   const todo = withMedia.filter(e => e.attachments === undefined);
   let failed = 0;
+  if (!navigator.onLine && todo.length === withMedia.length) {
+    panel.innerHTML = '<p class="muted">📴 المعرض يحتاج اتصالاً — المصغّرات لا تُخزَّن محلياً (خصوصية). ما كان مفتوحاً في هذه الجلسة يبقى معروضاً.</p>';
+    return;
+  }
   if (todo.length) {
-    panel.innerHTML = `<p class="muted">⏳ جارٍ تحميل مصغّرات ${todo.length} يومية... (تُخزَّن مرة واحدة فلا تُعاد مع كل تحديث)</p>`;
+    panel.innerHTML = `<p class="muted">⏳ جارٍ تحميل مصغّرات ${todo.length} يومية... (مرة واحدة في هذه الجلسة)</p>`;
     let done = 0;
     for (const e of todo) {
       try { await ensureFull(e); } catch { failed++; }
@@ -2064,10 +2012,8 @@ async function renderMediaTab(name) {
       const p = panel.querySelector('p');
       if (p) p.textContent = `⏳ جارٍ تحميل مصغّرات ${todo.length} يومية... ${done}/${todo.length}`;
     }
-    if (failed === todo.length) {
-      panel.innerHTML = navigator.onLine
-        ? '<p class="muted">⚠️ تعذّر تحميل المرفقات (انقطاع أو حد معدّل مؤقتاً) — اضغط التبويب مجدداً لإعادة المحاولة.</p>'
-        : '<p class="muted">📴 لا توجد مصغّرات مخزّنة محلياً لهذه اليوميات — اتصل بالإنترنت لتحميلها مرة واحدة، ثم تبقى محفوظة (مفتاح «سجلات ومصغّرات الوسائط» في الإعدادات).</p>';
+    if (failed === withMedia.length) {
+      panel.innerHTML = '<p class="muted">⚠️ تعذّر تحميل المرفقات (انقطاع أو حد معدّل مؤقتاً) — اضغط التبويب مجدداً لإعادة المحاولة.</p>';
       return;
     }
   }
@@ -2124,7 +2070,7 @@ document.querySelectorAll('#tabs .tab').forEach(b => b.onclick = () => switchTab
 function renderSettings() {
   const c = ctx();
   // حالة المفاتيح الفردية (الافتراضي مفعّل — '0' يعني مُعطَّل)
-  [['st-index', 'gj_st_index'], ['st-books', 'gj_st_books'], ['st-media', 'gj_st_media'], ['st-app', 'gj_st_app']].forEach(([id, key]) => {
+  [['st-index', 'gj_st_index'], ['st-books', 'gj_st_books'], ['st-app', 'gj_st_app']].forEach(([id, key]) => {
     const el = $(id);
     if (el) el.checked = LS.getItem(key) !== '0';
   });
@@ -2146,7 +2092,7 @@ function renderSettings() {
   if (navigator.storage && navigator.storage.estimate) {
     navigator.storage.estimate().then(est => {
       const el = $('store-info');
-      if (el && est && est.usage) el.textContent = base + ` • إجمالي تخزين الموقع (مع سجلات الوسائط): ${fmtSize(est.usage)}`;
+      if (el && est && est.usage) el.textContent = base + ` • إجمالي تخزين الموقع: ${fmtSize(est.usage)}`;
     }).catch(() => {});
   }
   const sums = { image: 0, video: 0, audio: 0 };
@@ -2329,7 +2275,7 @@ async function enterOffline() {
 (async function boot() {
   initTheme();
   // نظافة: امسح أي بقايا قديمة من النسخة السابقة (كلمة سر/توكن دائم)
-  ['gj_lock_hash', 'gj_device_id', 'gj_bind', 'gj_settings', 'gj_token_local', 'gj_token'].forEach(k => LS.removeItem(k));
+  ['gj_lock_hash', 'gj_device_id', 'gj_bind', 'gj_settings', 'gj_token_local', 'gj_token', 'gj_st_media'].forEach(k => LS.removeItem(k));
   const c = ctx();
   if (c.token && c.owner && c.repo && c.pwd) {
     if (!navigator.onLine) { await enterOffline(); return; }
