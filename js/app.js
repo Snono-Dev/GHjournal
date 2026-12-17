@@ -8,7 +8,7 @@ const SS = localStorage;
 // كل بيانات الدخول محفوظة محلياً بشكل دائم (لا تُمسح بإغلاق المتصفح، فقط بزر خروج). لا شيء آخر يُخزن.
 const S = { owner: 'gj_s_owner', repo: 'gj_s_repo', branch: 'gj_s_branch', token: 'gj_s_token', pwd: 'gj_s_pwd' };
 
-let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
+let MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
 
 // الرفع لا يستمر بعد إغلاق المتصفح (لا شيء يعمل بعد موت الصفحة) — لذا:
 // 1) نحذّر من إغلاق/تحديث التبويب أثناء الرفع. 2) إعادة الحفظ تُكمل من حيث توقفت (تتخطى المرفوع).
@@ -40,7 +40,8 @@ function setConn(ok) {
 // ---------- سياسة الذاكرة ----------
 // - المرفوعات: تُزال من الذاكرة فور نجاح الحفظ (المصغّرات تكفي، والكامل يُحمّل عند الطلب).
 // - المحمّلة (المفتوحة للعرض): تُحذف تلقائياً بعد 24 ساعة — لا لحظياً ولا للأبد.
-// - كل شيء في RAM فقط أصلاً: لا كتابة على القرص إطلاقاً، ويُمسح كله بإغلاق التبويب/الخروج.
+// - ملفات العرض المحمّلة في الذاكرة فقط: لا نكتبها على القرص، وتُمسح بإغلاق التبويب/الخروج
+//   (والاستثناءات المكتوبة على القرص: قائمة الانتظار ومفاتيح الإعدادات — كلها مشفّرة أو مفتاح إعداد)
 const DAY_MS = 24 * 3600 * 1000;
 function cacheBlob(key, url) { MEM.blobs.set(key, url); (MEM.blobAt = MEM.blobAt || new Map()).set(key, Date.now()); }
 function getBlob(key) {
@@ -229,7 +230,7 @@ $('btn-login').onclick = async () => {
     status($('login-status'), 'تم التحقق ✅');
     showApp();
     await loadEntries();
-    syncOutbox(true); // بعد التحميل (تحتاج sha) — ترفع ما كان منتظراً دون إنترنت
+    syncOutbox(); // بعد التحميل (تحتاج sha) — ترفع ما كان منتظراً دون إنترنت
   } catch (e) { status($('login-status'), 'فشل الدخول: ' + e.message, true); setConn(false); }
   finally { $('btn-login').disabled = false; }
 };
@@ -239,7 +240,7 @@ function logout() {
   [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k));
   try { LS.removeItem('gj_index_cache'); } catch {} // آخر نسخة محفوظة محلياً تُمسح مع الخروج
   try { LS.removeItem('gj_books_cache'); } catch {}
-  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], tab: 'journal', qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
+  MEM = { entries: [], sha: null, blobs: new Map(), pending: [], calCursor: new Date(), filterDate: '', filterTag: '', key: null, saltB64: null, loaded: false, open: new Set(), editing: null, editDel: new Set(), editNew: [], qedit: null, qdraft: null, books: [], booksSha: null, filterBook: '', formBooks: null, editBooks: null, bookEdit: null, cachedTags: null };
   location.reload();
 }
 $('btn-logout').onclick = logout;
@@ -663,6 +664,9 @@ async function putEntryFile(id, entryObj, msg, isNew) {
 
 // كتابة الفهرس كاملاً — عبر toIndexEntry فلا يحمل المحفوظ في الذاكرة مرفقات ولا مصغّرات
 async function persistIndex(msg) {
+  // حراسة: القائمة في وضع مختصر (نسخة مصغّرة دون إنترنت) — لا تُكتب أبداً فوق الفهرس الحقيقي
+  // (كانت النسخة المصغّرة ستمسح نصوص وعدادات يومياتك في الريبو) — جلب أولاً ثم أعد المحاولة
+  if (MEM.entries.some(x => x.stub)) throw new Error('القائمة ما زالت مختصرة — حدّث البيانات من الريبو (↻) ثم أعد الحفظ');
   const c = ctx();
   const wrapper = await encJSON(MEM.entries.map(toIndexEntry));
   const content = b64e(new TextEncoder().encode(wrapper));
@@ -834,13 +838,13 @@ async function loadEntries() {
     const arr = await decJSON(raw);
     MEM.entries = (Array.isArray(arr) ? arr : []).map(x => ({ ...x, attachments: undefined, bundle: undefined }));
     MEM.cachedTags = null; // بيانات كاملة في الذاكرة — الوسوم تُشتق منها مباشرة بلا كاش
-    await cacheIndex(); // كاش مصغّر (وسوم + عناوينآخر 5) → لتعمل بدون إنترنت بلا نصوص
+    await cacheIndex(); // كاش مصغّر (وسوم + عناوين آخر 5) → لتعمل بدون إنترنت بلا نصوص
     setConn(true);
   } catch (e) {
     if (String(e.message).includes('404')) {
       // لا فهرس بعد — جرّب الملف القديم الموحّد ورحّله (مرة واحدة وبانتظار اكتمالها)
       const ok = await migrateLegacy();
-      if (ok) await cacheIndex(); // بعد الترحيل: الكاش المصغّر ليعمل دون إنترنت
+      if (ok) { MEM.cachedTags = null; await cacheIndex(); } // بعد الترحيل: الكاش المصغّر (وسوم + عناوين آخر 5) → لتعمل بدون إنترنت بلا نصوص
       if (!ok) { MEM.entries = []; MEM.sha = null; setConn(true); }
     } else { setConn(false); throw e; }
   }
@@ -1057,6 +1061,13 @@ $('btn-save-entry').onclick = async () => {
   try {
     const c = ctx();
     if (!c.pwd) throw new Error('كلمة سر التشفير مفقودة — سجّل الدخول من جديد');
+    // وضع العرض المختصر (دخول دون إنترنت بخطأ مؤقت): نجلب الفهرس كاملاً قبل أي رفع —
+    // إلقاء النسخة المصغّرة في الفهرس الحقيقي كان سيمسح نصوص يومياتك. الحفظ دون إنترنت لا يمس هذا (يقف على قائمة الانتظار).
+    if (navigator.onLine && MEM.entries.some(x => x.stub)) {
+      prog('جلب الفهرس الكامل قبل الحفظ... 🔄');
+      await loadEntries();
+      if (MEM.entries.some(x => x.stub)) throw new Error('القائمة ما زالت مختصرة — اضغط ↻ تحديث أولاً ثم أعد الحفظ');
+    }
     uploading = true;
     const items = [...MEM.pending];
     const recBlob = MEM.blobs.get('__rec');
@@ -1067,7 +1078,7 @@ $('btn-save-entry').onclick = async () => {
     if (!navigator.onLine) {
       prog('لا إنترنت — تجهيز وحفظ محلياً... 📥');
       const prepared = await prepareItems(items, date, prog);
-      // تُخزن خاماً دائماً هنا (التشفير لحظة الرفع — يدعم التجزئة للضخم)، والمصغّرات جاهزة للعرض المحلي
+      // تُخزن خاماً دائماً هنا (التشفير لحظة الرفع — يدعم التجزئة للضخم)
       const files = [];
       for (const p of prepared) {
         files.push({ path: p.path, src: p.src, kind: p.kind, mime: p.mime, size: p.bytes.length, thumb: p.thumb, tw: p.tw, th: p.th, dur: p.dur, note: p.note, blob: new Blob([p.bytes], { type: 'application/octet-stream' }), enc: false });
@@ -1172,7 +1183,7 @@ async function renderOutbox(fromEdit) {
       <div class="row">${it.status === 'uploading' ? '' : `<button data-qedit="${it.id}">✏️ تعديل</button>`}<button data-sync="${it.id}">↻ رفع الآن</button><button data-qdel="${it.id}">🗑 حذف</button></div>
     </div>`;
   }).join('');
-  $('outbox-list').querySelectorAll('[data-sync]').forEach(b => b.onclick = () => syncOutbox(false, b.dataset.sync));
+  $('outbox-list').querySelectorAll('[data-sync]').forEach(b => b.onclick = () => syncOutbox(b.dataset.sync));
   $('outbox-list').querySelectorAll('[data-qdel]').forEach(b => b.onclick = async () => {
     if (!confirm('حذف هذه اليومية من قائمة الانتظار؟ (لن تُرفع — انتبه: ما رُفع جزئياً يبقى في الريبو)')) return;
     if (MEM.qedit === b.dataset.qdel) closeOutboxEdit();
@@ -1219,7 +1230,7 @@ function outboxEditHTML(d) {
   return `<div class="pend-row">
     <div class="pend-top"><strong>✏️ تعديل محلي (لم تُرفع بعد)</strong><span class="muted">${d.files.length} ملفات</span></div>
     <div class="grid2">
-      <label>التاريخ<input type="date" id="q-date" value="${esc(d.date)}" /></label>
+      <label>التاريخ<input type="date" id="q-edate" value="${esc(d.date)}" /></label>
       <label>المزاج<select id="q-mood">${moods.map(m => `<option value="${esc(m)}"${d.mood === m ? ' selected' : ''}>${m || '—'}</option>`).join('')}</select></label>
     </div>
     <label>العنوان<input id="q-title" value="${esc(d.title)}" /></label>
@@ -1251,9 +1262,10 @@ function wireOutboxEdit() {
     MEM.qtimer = setTimeout(() => { MEM.qtimer = null; outboxPut(d).catch(() => {}); }, 700);
   };
   // الحقول: التحديث في نسخة العمل عند كل ضغطة مفتاح (بلا إعادة بناء — لا يضيع التركيز)
-  ['q-date', 'q-mood', 'q-title', 'q-text'].forEach(id => {
+  // ملاحظة: معرّف حقل التاريخ هنا q-edate لا q-date — الأخير لفلتر التقويم الثابت (تكرار المعرّف كان يخترق التعديل)
+  [['q-edate', 'date'], ['q-mood', 'mood'], ['q-title', 'title'], ['q-text', 'text']].forEach(([id, key]) => {
     const el = $(id);
-    if (el) el.oninput = el.onchange = () => { d[id.slice(2)] = el.value; scheduleSave(); };
+    if (el) el.oninput = el.onchange = () => { d[key] = el.value; scheduleSave(); };
   });
   $('outbox-list').querySelectorAll('[data-qrm]').forEach(a => a.onclick = async (e) => {
     e.preventDefault();
@@ -1302,7 +1314,7 @@ function wireOutboxEdit() {
   }
   const sv = $('q-save');
   if (sv) sv.onclick = async () => {
-    d.date = $('q-date').value || d.date || todayISO();
+    d.date = $('q-edate').value || d.date || todayISO();
     d.mood = $('q-mood').value;
     d.title = $('q-title').value.trim() || '(بدون عنوان)';
     d.text = $('q-text').value;
@@ -1316,7 +1328,7 @@ function wireOutboxEdit() {
       await outboxPut(d);
       closeOutboxEdit();
       renderOutbox(true);
-      if (navigator.onLine) syncOutbox(false, d.id); // متصل → تُرفع فوراً كما لو حُفظت للتو
+      if (navigator.onLine) syncOutbox(d.id); // متصل → تُرفع فوراً كما لو حُفظت للتو
     } catch (err) {
       alert('تعذّر الحفظ: ' + err.message);
       sv.disabled = false;
@@ -1334,7 +1346,7 @@ function wireOutboxEdit() {
 }
 
 let syncing = false;
-async function syncOutbox(auto, onlyId) {
+async function syncOutbox(onlyId) {
   if (syncing) return;
   if (!navigator.onLine) { renderOutbox(); return; }
   const c = ctx();
@@ -1398,7 +1410,7 @@ async function goOnlineRefresh() {
       await loadEntries();
     } catch { return; }
   }
-  syncOutbox(true);
+  syncOutbox();
 }
 window.addEventListener('online', goOnlineRefresh);
 window.addEventListener('offline', () => renderOutbox());
@@ -1441,7 +1453,7 @@ $('btn-tags').onclick = () => {
 // ---------- معالجات تبويب الإعدادات ----------
 $('btn-theme2').onclick = () => $('btn-theme').click(); // نفس مفتاح الثيم في الشريط العلوي
 $('btn-clear-cache').onclick = () => {
-  if (!confirm('مسح كل الكاش المحلي (الفهرس المصغّر والكتب)؟ لن تُعرض بياناتك دون إنترنت حتى أول تحديث ناجح. بيانات الريبو لا تُمس.')) return;
+  if (!confirm('مسح كاش البيانات المحلي (الفهرس المصغّر والكتب)؟ لن تُعرض بياناتك دون إنترنت حتى أول تحديث ناجح. بيانات الريبو ولا كاش ملفات التطبيق لا تُمس.')) return;
   try { LS.removeItem('gj_index_cache'); } catch {}
   try { LS.removeItem('gj_books_cache'); } catch {}
   renderSettings();
@@ -1451,7 +1463,10 @@ $('btn-clear-cache').onclick = () => {
  ['st-books', 'gj_st_books', async () => { try { LS.removeItem('gj_books_cache'); } catch {} }]].forEach(([id, key, clear]) => {
   const el = $(id);
   if (el) el.onchange = async () => {
-    if (el.checked) { try { LS.removeItem(key); } catch {} } // تشغيل → يعود الافتراضي (كتابة عند أول فرصة)
+    if (el.checked) {
+      try { LS.removeItem(key); } catch {} // تشغيل → يعود الافتراضي
+      if (key === 'gj_st_index' && !MEM.entries.some(x => x.stub)) cacheIndex(); // الفهرس يُكتب فوراً (وفي وضع مختصر يُبنى عند أول تحميل كامل)
+    }
     else { try { LS.setItem(key, '0'); } catch {} await clear(); }
     renderSettings();
   };
@@ -1717,12 +1732,14 @@ function renderEntries() {
     (!fb || bookHasEntry(fb, e)) &&
     (!q || (e.title + ' ' + e.text).includes(q))
   );
-  // شريط الوسوم: جمع كل الوسوم من كل اليوميات مع عدّاد، والنشط مظلّل
+  // شريط الوسوم: عدّادات كاملة من الكاش المصغّر عند عدم الاتصال، وإلا جمعاً من كل يوميات الذاكرة
   // يمكن إخفاؤه (زر 🏷️) — يُحفظ الاختيار، وحين مخفي لا يُظهر سوى الوسم النشط وحده كي يُلغى
   {
-    const counts = {};
-    for (const e of MEM.entries) for (const t of entryTags(e)) counts[t] = (counts[t] || 0) + 1;
-    if (MEM.cachedTags) for (const t in MEM.cachedTags) if (!(t in counts)) counts[t] = MEM.cachedTags[t]; // الكاش المصغّر يضيف وسوم كل يومياتك (دون إنترنت)
+    const counts = MEM.cachedTags ? { ...MEM.cachedTags } : {}; // الكاش يحمل عدّاد كل وسومك كاملاً (لا نُكمل من 5 نسخ مختصرة — تحتُ العدّاد)
+    for (const e of MEM.entries) {
+      if (e.stub) continue; // وسوم النسخة المختصرة محسوبة أعلاه بعدّادها الحقيقي
+      for (const t of entryTags(e)) counts[t] = (counts[t] || 0) + 1;
+    }
     const bar = $('tag-bar');
     const hidden = LS.getItem('gj_tags_hidden') === '1';
     const tbtn = $('btn-tags');
@@ -1911,7 +1928,6 @@ async function openCard(card) {
   if (!card || card.disabled) return;
   card.disabled = true;
   const meta = card.querySelector('.tc-meta');
-  const orig = meta ? meta.textContent : '';
   if (meta) meta.textContent = '⏳ تحميل وفك تشفير...';
   try {
     const kind = card.dataset.kind, nm = card.dataset.nm, mime = card.dataset.mime || 'application/octet-stream';
@@ -1963,7 +1979,6 @@ async function openCard(card) {
     if (/too small/i.test(msg)) msg = 'وصلت بيانات ناقصة من GitHub — أعد المحاولة (ملفاتك في الريبو سليمة، لم يُفقد شيء)';
     if (meta) meta.textContent = '⚠️ ' + msg + ' — اضغط لإعادة المحاولة';
     else card.title = String(msg);
-    void orig;
   }
 }
 
@@ -2053,7 +2068,6 @@ function jumpToEntry(id) {
 // تبديل التبويب — المعرض يُعاد بناؤه عند كل فتح (ومحمّل سابقاً في الجلسة → فوري بلا طلب)
 function switchTab(name) {
   if (name !== 'journal' && name !== 'settings' && name !== 'books' && !MEDIA_TABS[name]) name = 'journal';
-  MEM.tab = name;
   document.querySelectorAll('#tabs .tab').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   ['journal', 'images', 'videos', 'audio', 'books', 'settings'].forEach(n => {
     const el = $('panel-' + n);
@@ -2259,7 +2273,7 @@ function isAuthError(e) {
   return /401|403|404|مرفوض|صلاحية|غير موجود/.test(String((e && e.message) || e || ''));
 }
 function clearCreds() { [S.owner, S.repo, S.branch, S.token, S.pwd].forEach(k => SS.removeItem(k)); MEM.key = null; }
-// دون إنترنت: تُعرض آخر نسخة محفوظة محلياً (الفهرس نفسه مشفّر — فكّه بكلمة السر المحفوظة نفسها)
+// دون إنترنت: تُعرض نسخة مصغّرة محفوظة محلياً (وسوم + عناوين آخر 5 — الفهرس نفسه مشفّر بملح محفوظ)
 async function enterOffline() {
   showApp();
   MEM.sha = null; MEM.loaded = false;
@@ -2267,7 +2281,7 @@ async function enterOffline() {
   const cached = await loadCachedIndex();
   await loadCachedBooks().catch(() => {}); // كتب آخر نسخة — ليعمل الفلتر والتبويب دون إنترنت
   $('sess-info').textContent = cached
-    ? `📴 دون إنترنت — ${c.owner}/${c.repo} — تُعرض آخر نسخة محفوظة على هذا الجهاز، والإضافة تدخل قائمة الانتظار`
+    ? `📴 دون إنترنت — ${c.owner}/${c.repo} — تُعرض الوسوم وعناوين آخر 5 يوميات (نسخة مصغّرة محفوظة)، والإضافة تدخل قائمة الانتظار`
     : `📴 دون إنترنت — ${c.owner}/${c.repo} — يمكنك الإضافة وستُحفظ في قائمة الانتظار`;
   renderAll();
   renderOutbox();
@@ -2284,7 +2298,7 @@ async function enterOffline() {
       await getKey();
       showApp();
       await loadEntries();
-      syncOutbox(true);
+      syncOutbox();
       return;
     } catch (e) {
       if (!navigator.onLine || !isAuthError(e)) { await enterOffline(); return; }
