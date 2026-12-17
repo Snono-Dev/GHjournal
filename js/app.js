@@ -713,10 +713,7 @@ async function ensureFull(e) {
 // كاش محلي للفهرس — مصغّر بقرار الخصوصية: لا يُحفظ إلا الوسوم (بعدّادها) وعناوين آخر 5 يوميات
 // (عنوان + تاريخ). لا نصوص ولا يوميات أقدم ولا مزاج ولا مرفقات. مشفّر بكلمة السر نفسها.
 function cacheRepoKey() { const c = ctx(); return `${c.owner}/${c.repo}`; }
-// مفاتيح «تخزين دون إنترنت» في الإعدادات — كل عنصر على حدة، والافتراضي مفعّل ('0' = مُعطَّل)
-function stOn(k) { try { return LS.getItem(k) !== '0'; } catch { return true; } }
 function cacheIndex() {
-  if (!stOn('gj_st_index')) return Promise.resolve(); // مُعطَّل من الإعدادات — لا كتابة ولا كاش
   const tags = {};
   for (const e of MEM.entries) for (const t of entryTags(e)) tags[t] = (tags[t] || 0) + 1;
   const recent = [...MEM.entries]
@@ -776,7 +773,6 @@ function bookStats(b) {
   return { n: dates.length, from: dates[0] || '', to: dates[dates.length - 1] || '' };
 }
 function cacheBooks(wrapperStr) {
-  if (!stOn('gj_st_books')) return; // مُعطَّل من الإعدادات — لا كتابة ولا كاش
   try { LS.setItem('gj_books_cache', JSON.stringify({ repo: cacheRepoKey(), s: wrapperStr })); }
   catch { try { LS.removeItem('gj_books_cache'); } catch {} }
 }
@@ -1458,33 +1454,6 @@ $('btn-clear-cache').onclick = () => {
   try { LS.removeItem('gj_books_cache'); } catch {}
   renderSettings();
 };
-// مفاتيح فردية لكل تخزين دون إنترنت — الإيقاف يوقف الكتابة ويُمسح المحفوظ فوراً من هذا الجهاز
-[['st-index', 'gj_st_index', async () => { try { LS.removeItem('gj_index_cache'); } catch {} }],
- ['st-books', 'gj_st_books', async () => { try { LS.removeItem('gj_books_cache'); } catch {} }]].forEach(([id, key, clear]) => {
-  const el = $(id);
-  if (el) el.onchange = async () => {
-    if (el.checked) {
-      try { LS.removeItem(key); } catch {} // تشغيل → يعود الافتراضي
-      if (key === 'gj_st_index' && !MEM.entries.some(x => x.stub)) cacheIndex(); // الفهرس يُكتب فوراً (وفي وضع مختصر يُبنى عند أول تحميل كامل)
-    }
-    else { try { LS.setItem(key, '0'); } catch {} await clear(); }
-    renderSettings();
-  };
-});
-{
-  const el = $('st-app'); // ملفات التطبيق (PWA): الإيقاف يلغي التسجيل ويمسح كاش الملفات فوراً
-  if (el) el.onchange = async () => {
-    if (el.checked) {
-      try { LS.removeItem('gj_st_app'); } catch {}
-      if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
-    } else {
-      try { LS.setItem('gj_st_app', '0'); } catch {}
-      try { (await navigator.serviceWorker.getRegistrations()).forEach(r => r.unregister()); } catch {}
-      try { const ks = await caches.keys(); await Promise.all(ks.map(k => caches.delete(k))); } catch {}
-    }
-    renderSettings();
-  };
-}
 $('btn-reload2').onclick = async () => {
   const b = $('btn-reload2'), old = b.textContent;
   b.disabled = true; b.textContent = '⏳ جارٍ التحديث...';
@@ -2083,11 +2052,6 @@ document.querySelectorAll('#tabs .tab').forEach(b => b.onclick = () => switchTab
 // محتوى تبويب الإعدادات — يُحسب عند كل فتح (بلا أي طلب للريبو)
 function renderSettings() {
   const c = ctx();
-  // حالة المفاتيح الفردية (الافتراضي مفعّل — '0' يعني مُعطَّل)
-  [['st-index', 'gj_st_index'], ['st-books', 'gj_st_books'], ['st-app', 'gj_st_app']].forEach(([id, key]) => {
-    const el = $(id);
-    if (el) el.checked = LS.getItem(key) !== '0';
-  });
   let idxBytes = 0, bookBytes = 0, totalBytes = 0, nkeys = 0;
   try {
     for (let i = 0; i < LS.length; i++) {
@@ -2288,8 +2252,8 @@ async function enterOffline() {
 }
 (async function boot() {
   initTheme();
-  // نظافة: امسح أي بقايا قديمة من النسخة السابقة (كلمة سر/توكن دائم)
-  ['gj_lock_hash', 'gj_device_id', 'gj_bind', 'gj_settings', 'gj_token_local', 'gj_token', 'gj_st_media'].forEach(k => LS.removeItem(k));
+  // نظافة: امسح أي بقايا قديمة (كلمة سر/توكن دائم) + مفاتيح إيقاف التخزين التي أُلغيت مع قسم الإعدادات
+  ['gj_lock_hash', 'gj_device_id', 'gj_bind', 'gj_settings', 'gj_token_local', 'gj_token', 'gj_st_media', 'gj_st_index', 'gj_st_books', 'gj_st_app'].forEach(k => LS.removeItem(k));
   const c = ctx();
   if (c.token && c.owner && c.repo && c.pwd) {
     if (!navigator.onLine) { await enterOffline(); return; }
